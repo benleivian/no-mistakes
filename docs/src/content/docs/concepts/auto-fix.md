@@ -48,7 +48,7 @@ That deterministic rerun sits strictly before the agent rounds described above:
 1. Every check finishes and at least one has failed.
 2. If all of those failures are provider-attributed checks, the pull request has no merge conflict, and the configured budget authorizes it, each one is re-run and the monitor keeps polling. No `auto_fix.ci` attempt is consumed.
 3. When such a detected provider-attributed outcome is the only remaining issue, a check with no authorized or outstanding rerun pauses for a decision without consuming an `auto_fix.ci` attempt.
-4. Every other failure becomes an `auto-fix` finding on its first observation and enters the `auto_fix.ci` loop through the same executor loop described above. A red check from a supported review bot (currently Greptile) becomes `ask-user` findings instead, one per unresolved review comment, so the bot's opinion parks for a decision rather than spending a fix round. On GitLab no check can be attributed to a review bot, so the bot's unresolved discussions are read only under [`ci.review_bot_comments: always`](/no-mistakes/reference/repo-config/#cireview_bot_comments), through that same `ask-user` path.
+4. Every other failure becomes an `auto-fix` finding on its first observation and enters the `auto_fix.ci` loop through the same executor loop described above. A red check from a supported review bot (Greptile, or CodeRabbit or GitHub Copilot when opted in through [`ci.required_reviews`](/no-mistakes/reference/repo-config/#cirequired_reviews)) becomes `ask-user` findings instead, one per unresolved review comment, so the bot's opinion parks for a decision rather than spending a fix round. GitLab's check and comment behavior is described in the [CI step reference](/no-mistakes/reference/pipeline-steps/#ci).
 
 [`ci.rerun_transient`](/no-mistakes/reference/repo-config/#cirerun_transient) owns the budget, the exact classification, and every case that skips the rerun.
 
@@ -100,6 +100,13 @@ After a user-triggered fix, the step re-runs. It completes if the check passes a
 When the Review, Test, Document, Lint, CI, or a repository gate repair commits agent changes, its subject comes from `commit.fix_message`.
 The [global config reference](/no-mistakes/reference/global-config/#commitfix_message) owns the template syntax, default, validation rules, size limits, and supported placeholders; the [repo config reference](/no-mistakes/reference/repo-config/#commitfix_message) owns the repository override and trust behavior.
 Any [`commit.trailers`](/no-mistakes/reference/global-config/#committrailers) follow the subject, rendered for the agent and model that produced that commit's changes.
+A commit the agent makes itself with `git commit` is held to the same settings: the pipeline rewrites the message of each agent commit since the recorded head to the rendered subject and trailers, keeping its tree and author, and records the new head. A chain that is not linear (for example a merge commit) fails the step instead of publishing the agent's own message. A CI repair that rebases rewrites history instead of extending the recorded head, so its commits are kept as they are and the repair revalidates from Review. With [`ci.carry_review_on_replay`](/no-mistakes/reference/repo-config/#cicarry_review_on_replay) enabled and `ci.revalidate_repairs` disabled, a rebase proven to replay the reviewed commits unchanged restarts from Test instead.
+
+When a fix or CI repair rewrites an agent commit, Git uses the effective `commit.gpgsign` setting in the run worktree. If it is true, Git signs each replacement with the configured signer. If it is false or unset, Git creates unsigned replacements.
+On Unix, the rewrite runs without a controlling terminal. Each signed replacement has its own 60-second deadline.
+If the signing setting is invalid or the signer fails or times out, the fix attempt reports the error and stops before publication. The rewrite moves `HEAD` only after every replacement succeeds.
+See the [Git commit environment](/no-mistakes/reference/environment/#git-commit-environment) for the signing configuration and SSH prompt behavior.
+
 The pipeline validates the template, agent summary, predicted output size, final rendered subject, and trailers before `git add -A`, so a rejected value does not leave changes staged.
 The combined document-and-lint housekeeping pass runs in the Document step, so its documentation and safe lint fixes use the Document value for `{{.Step}}`; configured-command lint fixes use the Lint value.
 
@@ -116,6 +123,8 @@ Each execution of a step (initial run or follow-up auto-fix run) is recorded as 
 A round stores its findings, duration, any selected finding IDs and whether that selection came from the user or auto-fix filtering, the merged finding payload actually sent to the fix agent for that round, and any one-line fix summary from that execution.
 That merged payload can include per-finding user notes and user-authored findings added from the TUI or AXI interface.
 AXI status uses the same round history and the persisted auto-fix limit to show the active fix attempt, for example `auto-fix 1/3` or `fix 2`.
+The `auto-fix N/M` label counts only rounds whose selection came from the automatic fix loop, so it matches the executor's limit.
+A fix you start yourself is counted only in the `fix N` total, not against the automatic limit.
 The step log records a marker when each automatic or user-triggered fix round starts.
 The generated PR can surface this recorded evidence; the [pipeline steps reference](/no-mistakes/reference/pipeline-steps/#pr) owns the PR body composition and size-limit contract.
 The full round history remains available in the run log.

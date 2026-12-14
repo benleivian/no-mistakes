@@ -1,6 +1,7 @@
 package db
 
 import (
+	"crypto/sha256"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -9,7 +10,10 @@ import (
 
 	"github.com/kunchenguid/no-mistakes/internal/agentcfg"
 	"github.com/kunchenguid/no-mistakes/internal/buildinfo"
+	"github.com/kunchenguid/no-mistakes/internal/callerrestrictions"
 	"github.com/kunchenguid/no-mistakes/internal/closingissues"
+	"github.com/kunchenguid/no-mistakes/internal/integration"
+	"github.com/kunchenguid/no-mistakes/internal/runenv"
 	"github.com/kunchenguid/no-mistakes/internal/types"
 	"github.com/kunchenguid/no-mistakes/internal/verificationplan"
 )
@@ -28,7 +32,14 @@ type Run struct {
 	// a run exists cannot retarget the run. It is nil only for runs recorded
 	// before the column existed, which worktrees.RecordedDir resolves to the
 	// default placement.
-	WorktreeDir      *string
+	WorktreeDir *string
+	// EvidenceDir is the absolute directory this run writes evidence into,
+	// resolved once at creation from evidence_dir (or the local_root default).
+	// Nil only for runs recorded before the column existed. Those keep
+	// resolving through test.evidence.local_root and ignore a later
+	// evidence_dir, so a settings change cannot retarget them and nothing
+	// moves an existing directory.
+	EvidenceDir      *string
 	SubmittedHeadSHA *string
 	// NoMistakesVersion and NoMistakesBuildSHA identify the binary that created
 	// this run. They remain nil only for runs recorded before these fields.
@@ -37,13 +48,18 @@ type Run struct {
 	// ReviewApprovedHeadSHA is the exact commit approved by the last
 	// successfully completed full review. It is nil for legacy runs and until
 	// review completes; mutable run/worktree heads never infer this authority.
-	ReviewApprovedHeadSHA  *string
-	Status                 types.RunStatus
-	PRURL                  *string
-	PRState                *string
-	PRStateObservedAt      *int64
-	CIReadyAt              *int64
-	CIReadyNoCI            bool
+	ReviewApprovedHeadSHA *string
+	Status                types.RunStatus
+	PRURL                 *string
+	PRState               *string
+	PRStateObservedAt     *int64
+	CIReadyAt             *int64
+	CIReadyNoCI           bool
+	// CIReleasedAt is non-nil once the CI step finished at its checks-passed
+	// verdict under ci.release_after_checks_pass, releasing the run there. It
+	// is the durable record of that opt-in path, so the run's terminal status
+	// never reads as checks_passed for a run that only monitored the PR.
+	CIReleasedAt           *int64
 	LastPushedSHA          *string
 	PushTargetKind         *string
 	PushTargetFingerprint  *string
@@ -72,6 +88,7 @@ type Run struct {
 	ParkedMS        int64
 	Intent          *string
 	IntentSource    *string
+	IntentCheckJSON *string `json:"-"`
 	IntentSessionID *string
 	IntentScore     *float64
 	// LaunchNonce, LaunchValidationGeneration, and LaunchIntentDigest are
@@ -85,6 +102,8 @@ type Run struct {
 	// It is set by the operator (axi run --base-branch) and takes precedence
 	// over pr.base_branch in repo config for this run only.
 	PRBaseBranch *string
+	// Integration pins an explicitly selected remote, URL and default branch.
+	Integration *integration.Destination
 	// OmitIntent records the caller-side, tighten-only decision to keep the
 	// generated Intent section out of the PR body for this run. It is the
 	// OR of the per-run flag and the operator's global intent.publish_intent
@@ -93,36 +112,69 @@ type Run struct {
 	// by the PR step.
 	OmitIntent bool
 	// PiProfile is immutable launch selection; nil retains legacy live config.
-	PiProfile        *agentcfg.PiProfile
-	VerificationPlan *verificationplan.Snapshot
+	PiProfile       *agentcfg.PiProfile
+	ReviewerProfile *agentcfg.ReviewerProfile
+	// TranscriptHomes is immutable caller context, local to discovery.
+	TranscriptHomes *runenv.TranscriptHomes `json:"-"`
+	// QuotaRouting is the run's quota-aware agent ordering record (the
+	// quotarouting.Record JSON), written at run setup when the feature is on
+	// and appended to when a mid-run quota switch moves the run. Empty for
+	// runs from before the feature and whenever it is off. It is local-only.
+	QuotaRouting       string
+	VerificationPlan   *verificationplan.Snapshot
+	CallerRestrictions *callerrestrictions.Record
 	// ClosingIssueRefs are the explicit issues (axi run --closes) the generated
 	// PR should close, canonicalized by internal/closingissues.
 	ClosingIssueRefs []string
 	// ClosingIssueRefsLockedAt is non-nil once a PR body composition has sampled
 	// ClosingIssueRefs, after which a reattach can no longer add to them.
 	ClosingIssueRefsLockedAt *int64
-	CreatedAt                int64
-	UpdatedAt                int64
+	// PRTitle and PRBody are the caller-supplied PR title and description
+	// (axi run --pr-title / --pr-body-file), already validated. They are
+	// written only when the run is inserted, so a launch receipt can compare
+	// them without a race. Nil means none was supplied. Freshness is persisted
+	// separately so inherited rerun/retry values cannot update an existing PR.
+	PRTitle      *string
+	PRBody       *string
+	PRTitleFresh bool
+	PRBodyFresh  bool
+	// PRTextAppliedAt is non-nil once the PR step has published this run's
+	// fresh supplied text; later PR-step passes in the run treat it as inherited.
+	PRTextAppliedAt *int64
+	CreatedAt       int64
+	UpdatedAt       int64
 }
 
-const runColumns = `id, repo_id, branch, head_sha, base_sha, worktree_dir, submitted_head_sha, no_mistakes_version, no_mistakes_build_sha, review_approved_head_sha, status, pr_url, pr_state, pr_state_observed_at, ci_ready_at, COALESCE(ci_ready_no_ci, 0), last_pushed_sha, push_target_kind, push_target_fingerprint, push_ref, last_pushed_at, push_generation, COALESCE(push_active, 0), terminal_head_verified_at, custody_returned_at, error, awaiting_agent_since, COALESCE(parked_ms, 0), intent, intent_source, intent_session_id, intent_score, launch_nonce, launch_validation_generation, launch_intent_digest, launch_receipt_claimed_at, pr_base_branch, COALESCE(omit_intent, 0), pi_profile, verification_plan, closing_issue_refs, closing_issue_refs_locked_at, created_at, updated_at`
+const runColumns = `id, repo_id, branch, head_sha, base_sha, worktree_dir, submitted_head_sha, no_mistakes_version, no_mistakes_build_sha, review_approved_head_sha, status, pr_url, pr_state, pr_state_observed_at, ci_ready_at, ci_ready_no_ci, ci_released_at, last_pushed_sha, push_target_kind, push_target_fingerprint, push_ref, last_pushed_at, push_generation, push_active, terminal_head_verified_at, custody_returned_at, error, awaiting_agent_since, parked_ms, intent, intent_source, intent_session_id, intent_score, intent_check_json, launch_nonce, launch_validation_generation, launch_intent_digest, launch_receipt_claimed_at, pr_base_branch, omit_intent, pi_profile, quota_routing, verification_plan, closing_issue_refs, closing_issue_refs_locked_at, pr_title, pr_body, pr_title_fresh, pr_body_fresh, pr_text_applied_at, evidence_dir, transcript_homes, created_at, updated_at, reviewer_profile, integration_destination`
+
+func (d *DB) runColumns() (string, error) {
+	return d.readProjection("runs", runColumns+", caller_restrictions", runScanTargets(&Run{}, &sql.NullString{})...)
+}
+
+func runScanTargets(r *Run, storedClosingIssues *sql.NullString) []any {
+	return []any{
+		&r.ID, &r.RepoID, &r.Branch, &r.HeadSHA, &r.BaseSHA, &r.WorktreeDir, &r.SubmittedHeadSHA, &r.NoMistakesVersion, &r.NoMistakesBuildSHA, &r.ReviewApprovedHeadSHA, &r.Status,
+		&r.PRURL, &r.PRState, &r.PRStateObservedAt, &r.CIReadyAt, &r.CIReadyNoCI, &r.CIReleasedAt,
+		&r.LastPushedSHA, &r.PushTargetKind, &r.PushTargetFingerprint, &r.PushRef,
+		&r.LastPushedAt, &r.PushGeneration, &r.PushActive, &r.TerminalHeadVerifiedAt,
+		&r.CustodyReturnedAt, &r.Error, &r.AwaitingAgentSince, &r.ParkedMS,
+		&r.Intent, &r.IntentSource, &r.IntentSessionID, &r.IntentScore, &r.IntentCheckJSON,
+		&r.LaunchNonce, &r.LaunchValidationGeneration, &r.LaunchIntentDigest, &r.LaunchReceiptClaimedAt,
+		&r.PRBaseBranch, &r.OmitIntent, &r.PiProfile, &r.QuotaRouting, &r.VerificationPlan,
+		storedClosingIssues, &r.ClosingIssueRefsLockedAt,
+		&r.PRTitle, &r.PRBody, &r.PRTitleFresh, &r.PRBodyFresh, &r.PRTextAppliedAt, &r.EvidenceDir, &r.TranscriptHomes,
+		&r.CreatedAt, &r.UpdatedAt,
+		&r.ReviewerProfile,
+		&r.Integration,
+		&r.CallerRestrictions,
+	}
+}
 
 func scanRun(row interface {
 	Scan(...any) error
 }, r *Run) error {
 	var storedClosingIssues sql.NullString
-	err := row.Scan(
-		&r.ID, &r.RepoID, &r.Branch, &r.HeadSHA, &r.BaseSHA, &r.WorktreeDir, &r.SubmittedHeadSHA, &r.NoMistakesVersion, &r.NoMistakesBuildSHA, &r.ReviewApprovedHeadSHA, &r.Status,
-		&r.PRURL, &r.PRState, &r.PRStateObservedAt, &r.CIReadyAt, &r.CIReadyNoCI,
-		&r.LastPushedSHA, &r.PushTargetKind, &r.PushTargetFingerprint, &r.PushRef,
-		&r.LastPushedAt, &r.PushGeneration, &r.PushActive, &r.TerminalHeadVerifiedAt,
-		&r.CustodyReturnedAt, &r.Error, &r.AwaitingAgentSince, &r.ParkedMS,
-		&r.Intent, &r.IntentSource, &r.IntentSessionID, &r.IntentScore,
-		&r.LaunchNonce, &r.LaunchValidationGeneration, &r.LaunchIntentDigest, &r.LaunchReceiptClaimedAt,
-		&r.PRBaseBranch, &r.OmitIntent, &r.PiProfile, &r.VerificationPlan,
-		&storedClosingIssues, &r.ClosingIssueRefsLockedAt,
-		&r.CreatedAt, &r.UpdatedAt,
-	)
+	err := row.Scan(runScanTargets(r, &storedClosingIssues)...)
 	if err != nil {
 		return err
 	}
@@ -143,6 +195,15 @@ func (r *Run) WorktreePath() string {
 	return *r.WorktreeDir
 }
 
+// EvidencePath returns the evidence directory pinned at run creation, or ""
+// when this run predates that pin.
+func (r *Run) EvidencePath() string {
+	if r == nil || r.EvidenceDir == nil {
+		return ""
+	}
+	return *r.EvidenceDir
+}
+
 // InsertRun creates a new run record.
 func (d *DB) InsertRun(repoID, branch, headSHA, baseSHA string) (*Run, error) {
 	return d.InsertRunWithIntent(repoID, branch, headSHA, baseSHA, nil, "")
@@ -156,9 +217,83 @@ func (d *DB) InsertRunWithIntent(repoID, branch, headSHA, baseSHA string, intent
 // caller-side omit-intent decision. The partial unique index remains the
 // duplicate defense across daemon processes; callers additionally serialize
 // selection under their branch lock.
-func (d *DB) InsertRunWithIntentAndLaunchNonce(repoID, branch, headSHA, baseSHA string, intent *RunIntent, launchNonce, validationGeneration, intentDigest, prBaseBranch string, omitIntent bool, plan *verificationplan.Snapshot, profiles ...*agentcfg.PiProfile) (*Run, error) {
+func (d *DB) InsertRunWithIntentAndLaunchNonce(repoID, branch, headSHA, baseSHA string, intent *RunIntent, launchNonce, validationGeneration, intentDigest, prBaseBranch string, omitIntent bool, plan *verificationplan.Snapshot, profiles ...agentcfg.RunSelection) (*Run, error) {
+	return d.InsertRunWithPRText(repoID, branch, headSHA, baseSHA, intent, launchNonce, validationGeneration, intentDigest, prBaseBranch, omitIntent, plan, RunPRText{}, profiles...)
+}
+
+// RunPRText is a caller-supplied PR title and description. An empty field
+// means that part was not supplied.
+type RunPRText struct {
+	Title string
+	Body  string
+	// Inherited fields remain available for PR creation, but cannot opt an
+	// existing PR into a metadata rewrite on a plain rerun or retry.
+	InheritedTitle bool
+	InheritedBody  bool
+}
+
+// PRTextDigest binds a caller-supplied PR title and description for strict
+// launch receipts and reattach checks. It is "" when neither was supplied, and
+// each value is length-prefixed so no title/body split shares a digest.
+func PRTextDigest(title, body string) string {
+	if title == "" && body == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%d:%s\n%d:%s", len(title), title, len(body), body)))
+	return fmt.Sprintf("%x", sum)
+}
+
+// PRTextDigest is PRTextDigest of the run's stored PR text.
+func (r *Run) PRTextDigest() string {
+	if r == nil {
+		return ""
+	}
+	var title, body string
+	if r.PRTitle != nil {
+		title = *r.PRTitle
+	}
+	if r.PRBody != nil {
+		body = *r.PRBody
+	}
+	return PRTextDigest(title, body)
+}
+
+// InsertRunWithPRText is InsertRunWithIntentAndLaunchNonce that also stores
+// the caller-supplied PR text in the same row write.
+func (d *DB) InsertRunWithPRText(repoID, branch, headSHA, baseSHA string, intent *RunIntent, launchNonce, validationGeneration, intentDigest, prBaseBranch string, omitIntent bool, plan *verificationplan.Snapshot, prText RunPRText, profiles ...agentcfg.RunSelection) (*Run, error) {
+	return d.InsertRunWithTranscriptHomes(repoID, branch, headSHA, baseSHA, intent, launchNonce, validationGeneration, intentDigest, prBaseBranch, omitIntent, plan, prText, nil, profiles...)
+}
+
+// InsertRunWithTranscriptHomes records discovery roots in the creation write,
+// before a run can be observed or resumed by the daemon.
+func (d *DB) InsertRunWithTranscriptHomes(repoID, branch, headSHA, baseSHA string, intent *RunIntent, launchNonce, validationGeneration, intentDigest, prBaseBranch string, omitIntent bool, plan *verificationplan.Snapshot, prText RunPRText, homes *runenv.TranscriptHomes, profiles ...agentcfg.RunSelection) (*Run, error) {
+	return d.InsertRunWithDestination(repoID, branch, headSHA, baseSHA, intent, launchNonce, validationGeneration, intentDigest, prBaseBranch, omitIntent, plan, prText, homes, nil, profiles...)
+}
+
+// InsertRunWithCallerRestrictions binds caller instructions in the creation
+// write, before any agent may start. The database rejects all later replacements.
+func (d *DB) InsertRunWithCallerRestrictions(repoID, branch, headSHA, baseSHA string, intent *RunIntent, launchNonce, validationGeneration, intentDigest, prBaseBranch string, omitIntent bool, plan *verificationplan.Snapshot, prText RunPRText, homes *runenv.TranscriptHomes, restrictions *callerrestrictions.Record, profiles ...agentcfg.RunSelection) (*Run, error) {
+	return d.InsertRunWithDestinationAndCallerRestrictions(repoID, branch, headSHA, baseSHA, intent, launchNonce, validationGeneration, intentDigest, prBaseBranch, omitIntent, plan, prText, homes, nil, restrictions, profiles...)
+}
+
+// InsertRunWithDestination persists routing in the creation write, before the
+// run is visible to recovery or receipt observers.
+func (d *DB) InsertRunWithDestination(repoID, branch, headSHA, baseSHA string, intent *RunIntent, launchNonce, validationGeneration, intentDigest, prBaseBranch string, omitIntent bool, plan *verificationplan.Snapshot, prText RunPRText, homes *runenv.TranscriptHomes, destination *integration.Destination, profiles ...agentcfg.RunSelection) (*Run, error) {
+	return d.InsertRunWithDestinationAndCallerRestrictions(repoID, branch, headSHA, baseSHA, intent, launchNonce, validationGeneration, intentDigest, prBaseBranch, omitIntent, plan, prText, homes, destination, nil, profiles...)
+}
+
+// InsertRunWithDestinationAndCallerRestrictions captures both immutable inputs
+// in the creation write, before any agent or recovery observer sees the run.
+func (d *DB) InsertRunWithDestinationAndCallerRestrictions(repoID, branch, headSHA, baseSHA string, intent *RunIntent, launchNonce, validationGeneration, intentDigest, prBaseBranch string, omitIntent bool, plan *verificationplan.Snapshot, prText RunPRText, homes *runenv.TranscriptHomes, destination *integration.Destination, restrictions *callerrestrictions.Record, profiles ...agentcfg.RunSelection) (*Run, error) {
+	if err := restrictions.Validate(); err != nil {
+		return nil, err
+	}
 	pin := agentcfg.OptionalPiProfile(profiles)
 	if err := pin.Validate(); err != nil {
+		return nil, err
+	}
+	reviewer := agentcfg.OptionalReviewerProfile(profiles)
+	if err := reviewer.Validate(); err != nil {
 		return nil, err
 	}
 	ts := now()
@@ -174,6 +309,10 @@ func (d *DB) InsertRunWithIntentAndLaunchNonce(repoID, branch, headSHA, baseSHA 
 		NoMistakesVersion:  &version,
 		NoMistakesBuildSHA: &buildSHA,
 		PiProfile:          pin,
+		ReviewerProfile:    reviewer,
+		TranscriptHomes:    homes,
+		CallerRestrictions: restrictions,
+		Integration:        destination,
 		Status:             types.RunPending,
 		CreatedAt:          ts,
 		UpdatedAt:          ts,
@@ -198,9 +337,17 @@ func (d *DB) InsertRunWithIntentAndLaunchNonce(repoID, branch, headSHA, baseSHA 
 		r.PRBaseBranch = &prBaseBranch
 	}
 	r.OmitIntent = omitIntent
+	if prText.Title != "" {
+		r.PRTitle = &prText.Title
+		r.PRTitleFresh = !prText.InheritedTitle
+	}
+	if prText.Body != "" {
+		r.PRBody = &prText.Body
+		r.PRBodyFresh = !prText.InheritedBody
+	}
 	_, err := d.sql.Exec(
-		`INSERT INTO runs (id, repo_id, branch, head_sha, base_sha, submitted_head_sha, no_mistakes_version, no_mistakes_build_sha, status, pr_state, intent, intent_source, intent_session_id, intent_score, launch_nonce, launch_validation_generation, launch_intent_digest, pr_base_branch, omit_intent, pi_profile, verification_plan, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'none', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		r.ID, r.RepoID, r.Branch, r.HeadSHA, r.BaseSHA, headSHA, r.NoMistakesVersion, r.NoMistakesBuildSHA, r.Status, r.Intent, r.IntentSource, r.IntentSessionID, r.IntentScore, r.LaunchNonce, r.LaunchValidationGeneration, r.LaunchIntentDigest, r.PRBaseBranch, r.OmitIntent, r.PiProfile, r.VerificationPlan, r.CreatedAt, r.UpdatedAt,
+		`INSERT INTO runs (id, repo_id, branch, head_sha, base_sha, submitted_head_sha, no_mistakes_version, no_mistakes_build_sha, status, pr_state, intent, intent_source, intent_session_id, intent_score, launch_nonce, launch_validation_generation, launch_intent_digest, pr_base_branch, omit_intent, pi_profile, verification_plan, pr_title, pr_body, pr_title_fresh, pr_body_fresh, transcript_homes, created_at, updated_at, reviewer_profile, integration_destination, caller_restrictions) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'none', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		r.ID, r.RepoID, r.Branch, r.HeadSHA, r.BaseSHA, headSHA, r.NoMistakesVersion, r.NoMistakesBuildSHA, r.Status, r.Intent, r.IntentSource, r.IntentSessionID, r.IntentScore, r.LaunchNonce, r.LaunchValidationGeneration, r.LaunchIntentDigest, r.PRBaseBranch, r.OmitIntent, r.PiProfile, r.VerificationPlan, r.PRTitle, r.PRBody, r.PRTitleFresh, r.PRBodyFresh, r.TranscriptHomes, r.CreatedAt, r.UpdatedAt, r.ReviewerProfile, r.Integration, r.CallerRestrictions,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("insert run: %w", err)
@@ -217,8 +364,7 @@ type RunWorktree struct {
 }
 
 // ActiveRunWorktrees returns the identity and recorded placement of every
-// pending or running run, and is the one runs query that must work against a
-// database this binary has not migrated yet.
+// pending or running run, including before this binary has migrated the database.
 //
 // The gate-execution-context preflight runs before any command opens the database
 // read-write, so on the first invocation after an upgrade it reads through
@@ -331,8 +477,12 @@ func (d *DB) runWorktreesOutside(prefix, statusClause string) ([]RunWorktree, er
 
 // GetRun returns a run by ID.
 func (d *DB) GetRun(id string) (*Run, error) {
+	columns, err := d.runColumns()
+	if err != nil {
+		return nil, err
+	}
 	r := &Run{}
-	err := scanRun(d.sql.QueryRow(`SELECT `+runColumns+` FROM runs WHERE id = ?`, id), r)
+	err = scanRun(d.sql.QueryRow(`SELECT `+columns+` FROM runs WHERE id = ?`, id), r)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -345,9 +495,13 @@ func (d *DB) GetRun(id string) (*Run, error) {
 // GetRunByLaunchNonce returns the one durable proof binding for a repository
 // branch, or nil when this nonce has not created a run.
 func (d *DB) GetRunByLaunchNonce(repoID, branch, launchNonce string) (*Run, error) {
+	columns, err := d.runColumns()
+	if err != nil {
+		return nil, err
+	}
 	r := &Run{}
-	err := scanRun(d.sql.QueryRow(
-		`SELECT `+runColumns+` FROM runs WHERE repo_id = ? AND branch = ? AND launch_nonce = ?`,
+	err = scanRun(d.sql.QueryRow(
+		`SELECT `+columns+` FROM runs WHERE repo_id = ? AND branch = ? AND launch_nonce = ?`,
 		repoID, branch, launchNonce,
 	), r)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -363,7 +517,37 @@ func (d *DB) GetRunByLaunchNonce(repoID, branch, launchNonce string) (*Run, erro
 // this caller is its first observer. The expected immutable receipt binding,
 // including an explicit PR base branch, is part of the UPDATE predicate, so a
 // conflicting observer cannot consume `created`.
-func (d *DB) ClaimLaunchReceipt(repoID, branch, launchNonce, submittedHeadSHA, validationGeneration, intentDigest, prBaseBranch string, omitIntent bool, profiles ...*agentcfg.PiProfile) (*Run, bool, error) {
+func (d *DB) ClaimLaunchReceipt(repoID, branch, launchNonce, submittedHeadSHA, validationGeneration, intentDigest, prBaseBranch string, omitIntent bool, profiles ...agentcfg.RunSelection) (*Run, bool, error) {
+	return d.ClaimLaunchReceiptWithPRText(repoID, branch, launchNonce, submittedHeadSHA, validationGeneration, intentDigest, prBaseBranch, omitIntent, "", profiles...)
+}
+
+// ClaimLaunchReceiptWithPRText is ClaimLaunchReceipt that also requires the
+// run's supplied PR text to match prTextDigest ("" for none). The digest is
+// checked on the row already read, and the UPDATE is pinned to that row's ID;
+// its PR text is written with the row and never changes, so a conflicting
+// observer cannot consume `created`, even when the row is inserted while this
+// call runs. With no row yet it returns nil, like any unclaimable receipt.
+func (d *DB) ClaimLaunchReceiptWithPRText(repoID, branch, launchNonce, submittedHeadSHA, validationGeneration, intentDigest, prBaseBranch string, omitIntent bool, prTextDigest string, profiles ...agentcfg.RunSelection) (*Run, bool, error) {
+	return d.ClaimLaunchReceiptWithCallerRestrictions(repoID, branch, launchNonce, submittedHeadSHA, validationGeneration, intentDigest, prBaseBranch, omitIntent, prTextDigest, "", profiles...)
+}
+
+// ClaimLaunchReceiptWithCallerRestrictions checks a requested captured-record
+// identity before consuming the first-observer receipt. The record is immutable
+// and the UPDATE is pinned to the row ID, just as for the supplied PR text.
+// An empty digest preserves the behavior of callers without restrictions.
+func (d *DB) ClaimLaunchReceiptWithCallerRestrictions(repoID, branch, launchNonce, submittedHeadSHA, validationGeneration, intentDigest, prBaseBranch string, omitIntent bool, prTextDigest, restrictionsDigest string, profiles ...agentcfg.RunSelection) (*Run, bool, error) {
+	return d.ClaimLaunchReceiptWithDestinationAndCallerRestrictions(repoID, branch, launchNonce, submittedHeadSHA, validationGeneration, intentDigest, prBaseBranch, omitIntent, prTextDigest, "", restrictionsDigest, profiles...)
+}
+
+// ClaimLaunchReceiptWithDestination compares the immutable routing pin on the
+// same row whose ID is used in the claim, before consuming created disposition.
+func (d *DB) ClaimLaunchReceiptWithDestination(repoID, branch, launchNonce, submittedHeadSHA, validationGeneration, intentDigest, prBaseBranch string, omitIntent bool, prTextDigest, baseRemote string, profiles ...agentcfg.RunSelection) (*Run, bool, error) {
+	return d.ClaimLaunchReceiptWithDestinationAndCallerRestrictions(repoID, branch, launchNonce, submittedHeadSHA, validationGeneration, intentDigest, prBaseBranch, omitIntent, prTextDigest, baseRemote, "", profiles...)
+}
+
+// ClaimLaunchReceiptWithDestinationAndCallerRestrictions verifies both immutable
+// request bindings before consuming the receipt for the exact stored row.
+func (d *DB) ClaimLaunchReceiptWithDestinationAndCallerRestrictions(repoID, branch, launchNonce, submittedHeadSHA, validationGeneration, intentDigest, prBaseBranch string, omitIntent bool, prTextDigest, baseRemote, restrictionsDigest string, profiles ...agentcfg.RunSelection) (*Run, bool, error) {
 	request := agentcfg.OptionalPiProfile(profiles)
 	if err := request.ValidateRequest(); err != nil {
 		return nil, false, err
@@ -372,47 +556,68 @@ func (d *DB) ClaimLaunchReceipt(repoID, branch, launchNonce, submittedHeadSHA, v
 	if request != nil {
 		model, effort = request.Model, string(request.Effort)
 	}
-	prBaseBranch = strings.TrimSpace(prBaseBranch)
-	for {
-		r := &Run{}
-		err := scanRun(d.sql.QueryRow(
-			`UPDATE runs SET launch_receipt_claimed_at = ?
-			 WHERE repo_id = ? AND branch = ? AND launch_nonce = ?
-			   AND submitted_head_sha = ? AND launch_validation_generation = ? AND launch_intent_digest = ?
-			   AND (? = '' OR pr_base_branch = ?)
-			   AND (? = 0 OR omit_intent = ?)
-			   AND (? = '' OR json_extract(pi_profile, '$.model') = ?)
-			   AND (? = '' OR json_extract(pi_profile, '$.effort') = ?)
-			   AND launch_receipt_claimed_at IS NULL
-			 RETURNING `+runColumns,
-			now(), repoID, branch, launchNonce, submittedHeadSHA, validationGeneration, intentDigest, prBaseBranch, prBaseBranch, omitIntent, omitIntent, model, model, effort, effort,
-		), r)
-		if err == nil {
-			return r, true, nil
-		}
-		if !errors.Is(err, sql.ErrNoRows) {
-			return nil, false, fmt.Errorf("claim launch receipt: %w", err)
-		}
-		r, err = d.GetRunByLaunchNonce(repoID, branch, launchNonce)
-		if err != nil {
-			return nil, false, err
-		}
-		if r == nil || !r.PiProfile.Matches(request) || r.LaunchReceiptClaimedAt != nil ||
-			r.SubmittedHeadSHA == nil || *r.SubmittedHeadSHA != submittedHeadSHA ||
-			r.LaunchValidationGeneration == nil || *r.LaunchValidationGeneration != validationGeneration ||
-			r.LaunchIntentDigest == nil || *r.LaunchIntentDigest != intentDigest ||
-			prBaseBranch != "" && (r.PRBaseBranch == nil || *r.PRBaseBranch != prBaseBranch) ||
-			omitIntent && !r.OmitIntent {
-			return r, false, nil
-		}
-		// A creator committed a matching row after UPDATE missed. Retry instead
-		// of labelling the first observer as a replay.
+	reviewer := agentcfg.OptionalReviewerProfile(profiles)
+	if err := reviewer.ValidateRequest(); err != nil {
+		return nil, false, err
 	}
+	rAgent, rModel, rEffort := "", "", ""
+	if reviewer != nil {
+		rAgent, rModel, rEffort = string(reviewer.Agent), reviewer.Model, string(reviewer.Effort)
+	}
+	prBaseBranch = strings.TrimSpace(prBaseBranch)
+	existing, err := d.GetRunByLaunchNonce(repoID, branch, launchNonce)
+	if err != nil || existing == nil {
+		return nil, false, err
+	}
+	if restrictionsDigest != "" && existing.CallerRestrictions.Digest() != restrictionsDigest {
+		return nil, false, fmt.Errorf("conflicting launch_nonce: caller restrictions differ from run record")
+	}
+	if existing.PRTextDigest() != prTextDigest {
+		return existing, false, nil
+	}
+	if !integration.MatchesRemote(integration.RemoteName(existing.Integration), baseRemote) {
+		return existing, false, nil
+	}
+	columns, err := d.runColumns()
+	if err != nil {
+		return nil, false, err
+	}
+	r := &Run{}
+	err = scanRun(d.sql.QueryRow(
+		`UPDATE runs SET launch_receipt_claimed_at = ?
+		 WHERE id = ? AND repo_id = ? AND branch = ? AND launch_nonce = ?
+		   AND submitted_head_sha = ? AND launch_validation_generation = ? AND launch_intent_digest = ?
+		   AND (? = '' OR pr_base_branch = ?)
+		   AND (? = 0 OR omit_intent = ?)
+		   AND (? = '' OR json_extract(pi_profile, '$.model') = ?)
+		   AND (? = '' OR json_extract(pi_profile, '$.effort') = ?)
+		   AND (? = '' OR json_extract(reviewer_profile, '$.agent') = ?)
+		   AND (? = '' OR json_extract(reviewer_profile, '$.model') = ?)
+		   AND (? = '' OR json_extract(reviewer_profile, '$.effort') = ?)
+		   AND launch_receipt_claimed_at IS NULL
+		 RETURNING `+columns,
+		now(), existing.ID, repoID, branch, launchNonce, submittedHeadSHA, validationGeneration, intentDigest, prBaseBranch, prBaseBranch, omitIntent, omitIntent, model, model, effort, effort, rAgent, rAgent, rModel, rModel, rEffort, rEffort,
+	), r)
+	if err == nil {
+		return r, true, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return nil, false, fmt.Errorf("claim launch receipt: %w", err)
+	}
+	r, err = d.GetRunByLaunchNonce(repoID, branch, launchNonce)
+	if err != nil {
+		return nil, false, err
+	}
+	return r, false, nil
 }
 
 // GetRunsByRepo returns all runs for a repo, newest first.
 func (d *DB) GetRunsByRepo(repoID string) ([]*Run, error) {
-	rows, err := d.sql.Query(`SELECT `+runColumns+` FROM runs WHERE repo_id = ? ORDER BY created_at DESC, id DESC`, repoID)
+	columns, err := d.runColumns()
+	if err != nil {
+		return nil, err
+	}
+	rows, err := d.sql.Query(`SELECT `+columns+` FROM runs WHERE repo_id = ? ORDER BY created_at DESC, id DESC`, repoID)
 	if err != nil {
 		return nil, fmt.Errorf("get runs by repo: %w", err)
 	}
@@ -433,8 +638,12 @@ func (d *DB) GetRunsByRepo(repoID string) ([]*Run, error) {
 // push without scanning (and rebuilding step data for) the repo's entire run
 // history, so the cost stays bounded to the handful of runs for one head.
 func (d *DB) GetRunsByRepoHead(repoID, branch, headSHA string) ([]*Run, error) {
+	columns, err := d.runColumns()
+	if err != nil {
+		return nil, err
+	}
 	rows, err := d.sql.Query(
-		`SELECT `+runColumns+` FROM runs WHERE repo_id = ? AND branch = ? AND head_sha = ? ORDER BY created_at DESC, id DESC`,
+		`SELECT `+columns+` FROM runs WHERE repo_id = ? AND branch = ? AND head_sha = ? ORDER BY created_at DESC, id DESC`,
 		repoID, branch, headSHA,
 	)
 	if err != nil {
@@ -458,15 +667,18 @@ func (d *DB) GetRunsByRepoHead(repoID, branch, headSHA string) ([]*Run, error) {
 // the current branch. When branch is empty, returns the most recently created
 // active run across any branch.
 func (d *DB) GetActiveRun(repoID, branch string) (*Run, error) {
+	columns, err := d.runColumns()
+	if err != nil {
+		return nil, err
+	}
 	r := &Run{}
-	var err error
 	if branch == "" {
 		err = scanRun(d.sql.QueryRow(
-			`SELECT `+runColumns+` FROM runs WHERE repo_id = ? AND status IN ('pending', 'running') ORDER BY created_at DESC, id DESC LIMIT 1`, repoID,
+			`SELECT `+columns+` FROM runs WHERE repo_id = ? AND status IN ('pending', 'running') ORDER BY created_at DESC, id DESC LIMIT 1`, repoID,
 		), r)
 	} else {
 		err = scanRun(d.sql.QueryRow(
-			`SELECT `+runColumns+` FROM runs WHERE repo_id = ? AND branch = ? AND status IN ('pending', 'running') ORDER BY created_at DESC, id DESC LIMIT 1`, repoID, branch,
+			`SELECT `+columns+` FROM runs WHERE repo_id = ? AND branch = ? AND status IN ('pending', 'running') ORDER BY created_at DESC, id DESC LIMIT 1`, repoID, branch,
 		), r)
 	}
 	if err == sql.ErrNoRows {
@@ -478,10 +690,37 @@ func (d *DB) GetActiveRun(repoID, branch string) (*Run, error) {
 	return r, nil
 }
 
+// GetIntegrationRuns reads only pinned runs for private-ref cleanup, without
+// materializing unrelated legacy runs and their intent text.
+func (d *DB) GetIntegrationRuns() ([]*Run, error) {
+	columns, err := d.runColumns()
+	if err != nil {
+		return nil, err
+	}
+	rows, err := d.sql.Query(`SELECT ` + columns + ` FROM runs WHERE integration_destination IS NOT NULL`)
+	if err != nil {
+		return nil, fmt.Errorf("get integration runs: %w", err)
+	}
+	defer rows.Close()
+	var runs []*Run
+	for rows.Next() {
+		r := &Run{}
+		if err := scanRun(rows, r); err != nil {
+			return nil, fmt.Errorf("scan integration run: %w", err)
+		}
+		runs = append(runs, r)
+	}
+	return runs, rows.Err()
+}
+
 // GetActiveRuns returns all pending or running runs across all repos, newest first.
 func (d *DB) GetActiveRuns() ([]*Run, error) {
+	columns, err := d.runColumns()
+	if err != nil {
+		return nil, err
+	}
 	rows, err := d.sql.Query(
-		`SELECT `+runColumns+` FROM runs WHERE status IN (?, ?) ORDER BY created_at DESC, id DESC`,
+		`SELECT `+columns+` FROM runs WHERE status IN (?, ?) ORDER BY created_at DESC, id DESC`,
 		types.RunPending, types.RunRunning,
 	)
 	if err != nil {
@@ -502,7 +741,10 @@ func (d *DB) GetActiveRuns() ([]*Run, error) {
 
 // UpdateRunStatus updates a run's status and updated_at timestamp.
 func (d *DB) UpdateRunStatus(id string, status types.RunStatus) error {
-	_, err := d.sql.Exec(`UPDATE runs SET status = ?, push_active = CASE WHEN ? IN ('completed', 'failed', 'cancelled') THEN 0 ELSE push_active END, terminal_head_verified_at = NULL, updated_at = ? WHERE id = ?`, status, status, now(), id)
+	// push_active is cleared for a terminal status: a run that can no longer
+	// push (or repair and re-push) must not keep the marker that makes
+	// concurrent sync refuse.
+	_, err := d.sql.Exec(`UPDATE runs SET status = ?, push_active = CASE WHEN ? THEN 0 ELSE push_active END, terminal_head_verified_at = NULL, updated_at = ? WHERE id = ?`, status, status.Terminal(), now(), id)
 	if err != nil {
 		return fmt.Errorf("update run status: %w", err)
 	}
@@ -518,6 +760,16 @@ func (d *DB) UpdateRunPRURL(id, prURL string) error {
 		return fmt.Errorf("update run pr url: %w", err)
 	}
 	return nil
+}
+
+// MarkRunPRTextApplied records that the run's fresh supplied PR text has been
+// published. The first timestamp wins.
+func (d *DB) MarkRunPRTextApplied(id string) (int64, error) {
+	ts := now()
+	if _, err := d.sql.Exec(`UPDATE runs SET pr_text_applied_at = COALESCE(pr_text_applied_at, ?), updated_at = ? WHERE id = ?`, ts, ts, id); err != nil {
+		return 0, fmt.Errorf("mark run pr text applied: %w", err)
+	}
+	return ts, nil
 }
 
 // PushBinding records the exact target and commit proven by a successful
@@ -598,12 +850,12 @@ func (d *DB) RebindRunPushedHead(id string, rebind PushRebind) (bool, error) {
 			AND push_target_kind = ? AND push_target_fingerprint = ? AND push_ref = ? AND COALESCE(push_active, 0) = 0
 			AND pr_state IS ? AND COALESCE(pr_state, '') NOT IN ('merged', 'closed')
 			AND NOT EXISTS (SELECT 1 FROM runs other WHERE other.repo_id = runs.repo_id AND other.branch = runs.branch AND other.id <> runs.id
-				AND other.status NOT IN (?, ?, ?, ?))
+				AND other.status NOT IN (?, ?, ?, ?, ?, ?))
 			AND EXISTS (SELECT 1 FROM repos WHERE repos.id = runs.repo_id AND repos.upstream_url = ? AND COALESCE(repos.fork_url, '') = ?)`,
 		rebind.Head, rebind.Head, now(), id, string(rebind.Status), rebind.ExpectedPushed, rebind.ExpectedGeneration,
 		rebind.ExpectedHead, rebind.CustodyReturned,
 		rebind.TargetKind, rebind.TargetFingerprint, rebind.Ref, rebind.PRState,
-		string(types.RunCompleted), string(types.RunFailed), string(types.RunCancelled), string(types.RunCIMonitorInterrupted),
+		string(types.RunCompleted), string(types.RunFailed), string(types.RunCancelled), string(types.RunChecksPassed), string(types.RunCIMonitorInterrupted), string(types.RunHandedOff),
 		rebind.UpstreamURL, rebind.ForkURL,
 	)
 	if err != nil {
@@ -827,6 +1079,21 @@ func (d *DB) SetRunWorktreeDir(id, dir string) error {
 	return nil
 }
 
+// SetRunEvidenceDir records the evidence directory resolved for this run.
+// A second call does not move it: existing runs stay where they were pinned,
+// including when evidence_dir later points somewhere else.
+func (d *DB) SetRunEvidenceDir(id, dir string) error {
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		return fmt.Errorf("set run evidence dir: empty path")
+	}
+	_, err := d.sql.Exec(`UPDATE runs SET evidence_dir = ?, updated_at = ? WHERE id = ? AND evidence_dir IS NULL`, dir, now(), id)
+	if err != nil {
+		return fmt.Errorf("set run evidence dir: %w", err)
+	}
+	return nil
+}
+
 // UpdateRunHeadSHA updates the run head SHA and timestamp.
 func (d *DB) UpdateRunHeadSHA(id, headSHA string) error {
 	_, err := d.sql.Exec(`UPDATE runs SET head_sha = ?, updated_at = ? WHERE id = ?`, headSHA, now(), id)
@@ -936,6 +1203,20 @@ func (d *DB) VerifyTerminalRunRecordedHead(id string, status types.RunStatus, re
 	return updated == 1, err
 }
 
+// VerifyTerminalRunUnmovedSubmittedHead stamps a terminal run's recorded head
+// as its verified head when the run never moved off the submitted head and never
+// recorded review authority, so it holds no pipeline commit. It is a
+// compare-and-swap on everything the caller's proof read.
+func (d *DB) VerifyTerminalRunUnmovedSubmittedHead(id string, status types.RunStatus, recordedHead string) (bool, error) {
+	ts := now()
+	result, err := d.sql.Exec(`UPDATE runs SET push_active = 0, terminal_head_verified_at = ?, updated_at = ? WHERE id = ? AND status = ? AND head_sha = ? AND submitted_head_sha = ? AND review_approved_head_sha IS NULL AND terminal_head_verified_at IS NULL AND custody_returned_at IS NULL`, ts, ts, id, status, recordedHead, recordedHead)
+	if err != nil {
+		return false, fmt.Errorf("verify terminal run unmoved submitted head: %w", err)
+	}
+	updated, err := result.RowsAffected()
+	return updated == 1, err
+}
+
 // RecordRunTerminalHeadEvidence records a managed worktree head that was
 // verified immediately before crash recovery makes the run terminal. The
 // subsequent stale-run status transition deliberately preserves this stamp.
@@ -972,6 +1253,21 @@ type RunIntent struct {
 	Source    string
 	SessionID string
 	Score     float64
+}
+
+// SetRunIntentCheck pins the merged admission policy for the run. It may be
+// written once after insertion and cannot be changed afterward.
+func (d *DB) SetRunIntentCheck(id, policyJSON string) error {
+	result, err := d.sql.Exec(`UPDATE runs SET intent_check_json = ? WHERE id = ? AND intent_check_json IS NULL`, policyJSON, id)
+	if err != nil {
+		return fmt.Errorf("pin run intent check: %w", err)
+	}
+	if changed, err := result.RowsAffected(); err != nil {
+		return fmt.Errorf("pin run intent check: %w", err)
+	} else if changed != 1 {
+		return fmt.Errorf("pin run intent check: run is missing or policy is already pinned")
+	}
+	return nil
 }
 
 // UpdateRunIntent persists the inferred user intent for a run.
@@ -1226,6 +1522,37 @@ func (d *DB) RecoverStaleRunsExcept(errMsg string, preserved map[string]struct{}
 
 	placeholders, args := recoveryExclusionClause(preserved)
 
+	// Older recovery paths left push ownership on terminal CI monitors.
+	// Repair those rows without changing publication or custody evidence.
+	_, err = tx.Exec(
+		`UPDATE runs SET push_active = 0 WHERE push_active = 1 AND status IN (?, ?, ?, ?, ?)`,
+		types.RunCompleted, types.RunFailed, types.RunCancelled, types.RunChecksPassed, types.RunCIMonitorInterrupted,
+	)
+	if err != nil {
+		return 0, fmt.Errorf("release terminal push ownership: %w", err)
+	}
+
+	readyArgs := []any{types.RunChecksPassed, ts, types.RunPending, types.RunRunning, types.StepCI, types.StepStatusCompleted}
+	readyArgs = append(readyArgs, args...)
+	readyResult, err := tx.Exec(
+		`UPDATE runs SET status = ?, error = NULL, push_active = 0,
+		 awaiting_agent_since = NULL, updated_at = ?
+		 WHERE status IN (?, ?) AND ci_ready_at IS NOT NULL AND ci_released_at IS NOT NULL
+		   AND lower(trim(pr_state)) = 'open'
+		   AND EXISTS (
+		       SELECT 1 FROM step_results ci
+		       WHERE ci.run_id = runs.id AND ci.step_name = ? AND ci.status = ?
+		   )`+placeholders,
+		readyArgs...,
+	)
+	if err != nil {
+		return 0, fmt.Errorf("recover completed CI runs: %w", err)
+	}
+	readyCount, err := readyResult.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("completed CI rows affected: %w", err)
+	}
+
 	// A daemon restart during the long-lived CI monitor should not turn an
 	// already-pushed PR into a failed run. Recover those runs before the broad
 	// failure update below so the hard-fail path keeps handling mid-pipeline
@@ -1243,7 +1570,7 @@ func (d *DB) RecoverStaleRunsExcept(errMsg string, preserved map[string]struct{}
 	ciArgs = append(ciArgs, args...)
 	ciResult, err := tx.Exec(
 		`UPDATE runs
-		 SET status = ?, error = ?, awaiting_agent_since = NULL, updated_at = ?
+		 SET status = ?, error = ?, push_active = 0, awaiting_agent_since = NULL, updated_at = ?
 		 WHERE status IN (?, ?)
 		   AND pr_url IS NOT NULL
 		   AND pr_url <> ''
@@ -1337,7 +1664,7 @@ func (d *DB) RecoverStaleRunsExcept(errMsg string, preserved map[string]struct{}
 	if err := tx.Commit(); err != nil {
 		return 0, fmt.Errorf("commit transaction: %w", err)
 	}
-	return int(ciCount + count), nil
+	return int(readyCount + ciCount + count), nil
 }
 
 func recoveryExclusionClause(preserved map[string]struct{}) (string, []any) {
@@ -1382,6 +1709,33 @@ func (d *DB) SetRunGates(id, gates string) error {
 	return nil
 }
 
+// SetRunQuotaRouting records (or amends) one run's quota-aware agent
+// ordering payload. The daemon owns the read-modify-write: it reads the run's
+// record, appends a mid-run switch, and writes the whole record back, so the
+// database stores an opaque JSON blob exactly as it does for the CI rerun
+// state.
+func (d *DB) SetRunQuotaRouting(id, payload string) error {
+	_, err := d.sql.Exec(`UPDATE runs SET quota_routing = ?, updated_at = ? WHERE id = ?`, payload, now(), id)
+	if err != nil {
+		return fmt.Errorf("set run quota routing: %w", err)
+	}
+	return nil
+}
+
+// GetRunQuotaRouting returns the run's stored quota-routing payload, or the
+// empty string when the run has none (feature off, or a pre-feature run).
+func (d *DB) GetRunQuotaRouting(id string) (string, error) {
+	var payload sql.NullString
+	err := d.sql.QueryRow(`SELECT quota_routing FROM runs WHERE id = ?`, id).Scan(&payload)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("get run quota routing: %w", err)
+	}
+	return payload.String, nil
+}
+
 // GetRunCIRerunState returns the CI step's persisted rerun budget for a run, or
 // the empty string when the run has never spent one. The payload is opaque
 // here: the CI step owns its shape, and the database only guarantees that what
@@ -1408,4 +1762,38 @@ func (d *DB) SetRunCIRerunState(id, state string) error {
 		return fmt.Errorf("set run ci rerun state: %w", err)
 	}
 	return nil
+}
+
+func (d *DB) GetRunEvidenceDirs() ([]string, error) {
+	rows, err := d.sql.Query(`SELECT DISTINCT evidence_dir FROM runs WHERE evidence_dir IS NOT NULL AND evidence_dir != ''`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var dirs []string
+	for rows.Next() {
+		var dir string
+		if err := rows.Scan(&dir); err != nil {
+			return nil, err
+		}
+		dirs = append(dirs, dir)
+	}
+	return dirs, rows.Err()
+}
+
+func (d *DB) GetRunWorktreeDirs() ([]string, error) {
+	rows, err := d.sql.Query(`SELECT DISTINCT worktree_dir FROM runs WHERE worktree_dir IS NOT NULL AND worktree_dir != ''`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var dirs []string
+	for rows.Next() {
+		var dir string
+		if err := rows.Scan(&dir); err != nil {
+			return nil, err
+		}
+		dirs = append(dirs, dir)
+	}
+	return dirs, rows.Err()
 }

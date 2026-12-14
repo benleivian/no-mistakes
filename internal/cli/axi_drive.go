@@ -17,16 +17,20 @@ import (
 
 	"github.com/kunchenguid/no-mistakes/internal/agentcfg"
 	"github.com/kunchenguid/no-mistakes/internal/branchsync"
+	"github.com/kunchenguid/no-mistakes/internal/callerrestrictions"
 	"github.com/kunchenguid/no-mistakes/internal/cimonitor"
 	"github.com/kunchenguid/no-mistakes/internal/closingissues"
+	"github.com/kunchenguid/no-mistakes/internal/config"
 	"github.com/kunchenguid/no-mistakes/internal/daemon"
 	"github.com/kunchenguid/no-mistakes/internal/db"
 	"github.com/kunchenguid/no-mistakes/internal/gate"
 	"github.com/kunchenguid/no-mistakes/internal/git"
+	"github.com/kunchenguid/no-mistakes/internal/integration"
 	"github.com/kunchenguid/no-mistakes/internal/ipc"
 	"github.com/kunchenguid/no-mistakes/internal/paths"
 	"github.com/kunchenguid/no-mistakes/internal/pipeline"
 	"github.com/kunchenguid/no-mistakes/internal/pipeline/steps"
+	"github.com/kunchenguid/no-mistakes/internal/runenv"
 	"github.com/kunchenguid/no-mistakes/internal/telemetry"
 	"github.com/kunchenguid/no-mistakes/internal/types"
 	"github.com/kunchenguid/no-mistakes/internal/verificationplan"
@@ -85,6 +89,9 @@ func emitAxiWaitElapsed(cmd *cobra.Command, wait time.Duration, reattach string,
 // run by id: status carries --run, and a reattach command without a --run form
 // is named as one that must run in the clone of that run.
 func emitAxiWaitElapsedForRun(cmd *cobra.Command, wait time.Duration, runID, reattach string, lead ...toon.Field) error {
+	if wait != defaultAxiWait {
+		reattach += " --wait " + wait.String()
+	}
 	reattachLine := fmt.Sprintf("Re-run `%s` to reattach for another %s", reattach, wait)
 	if runID != "" && !strings.Contains(reattach, "--run") {
 		reattachLine = fmt.Sprintf("Re-run `%s` in the clone of run %s to reattach for another %s", reattach, runID, wait)
@@ -112,10 +119,18 @@ func outcomeFor(status string) string {
 	switch types.RunStatus(status) {
 	case types.RunCompleted:
 		return "passed"
+	case types.RunChecksPassed:
+		// The run reached its validation verdict and stopped observing the PR,
+		// so this is the same word the still-monitoring acknowledgement uses:
+		// checks passed, the PR is ready for a human to merge. It stays
+		// checks-passed for good, because the merge is never observed here.
+		return "checks-passed"
 	case types.RunFailed:
 		return "failed"
 	case types.RunCancelled:
 		return "cancelled"
+	case types.RunHandedOff:
+		return "handed-off"
 	case types.RunCIMonitorInterrupted:
 		return "ci-monitor-interrupted"
 	default:
@@ -123,12 +138,15 @@ func outcomeFor(status string) string {
 	}
 }
 
-// outcomeForRun qualifies completed runs whose external checks were overridden
+// outcomeForRun qualifies successful terminal runs whose external checks were overridden
 // or whose publication/verification automatically skipped. Explicit per-run
 // skips carry no automatic cause and retain their existing outcome.
 func outcomeForRun(rv runView) string {
-	word := outcomeFor(rv.Status)
-	if word == "passed" && (rv.CIOverrideReason != "" || rv.TestOverrideReason != "") {
+	return qualifyOutcome(outcomeFor(rv.Status), rv)
+}
+
+func qualifyOutcome(word string, rv runView) string {
+	if (word == "passed" || word == "checks-passed") && (rv.CIOverrideReason != "" || rv.TestOverrideReason != "") {
 		return "passed-with-override"
 	}
 	if word == "passed" && len(rv.automaticSkips()) > 0 {
@@ -148,6 +166,7 @@ func newAxiRunCmd() *cobra.Command {
 	var model, effort string
 	var wait time.Duration
 	var closesIssues []string
+	var prTitle, prBodyFile string
 
 	cmd := &cobra.Command{
 		Use:   "run",
@@ -198,10 +217,29 @@ func newAxiRunCmd() *cobra.Command {
 			"the PR body fails the step instead of publishing a reference that would\n" +
 			"close nothing. Reattaching may add references until the PR body has been\n" +
 			"composed. It cannot be combined with --skip pr.\n\n" +
+			"--pr-title TEXT and --pr-body-file PATH (- reads stdin) supply the PR\n" +
+			"title and description when this run creates or updates the PR: the\n" +
+			"usual appendix (Intent, evidence in the pr.appendix mode, Issues) and the\n" +
+			"attestation follow the description. Either works alone; the other is\n" +
+			"drafted. pr.title_format applies to a supplied title, and a configured\n" +
+			"pr.title_check checks it but never rewrites it. Under pr.template\n" +
+			"the description must keep the template's top-level # headings. A supplied\n" +
+			"description is owned author text that later runs keep byte for byte. On\n" +
+			"an existing PR freshly passed flags replace only their named fields;\n" +
+			"inherited rerun values do not request an update. Empty or oversized titles,\n" +
+			"control or bidi characters, and no-mistakes markers are refused before any\n" +
+			"push. They are inherited by rerun and retry, and cannot be combined with\n" +
+			"--skip pr.\n\n" +
 			"--model and/or --effort opt into an immutable Pi profile for a new run.\n" +
 			"An omitted field comes from agent_config.pi; both must resolve. Requires\n" +
 			"Pi-only agents; raw native selection flags conflict. The pin outranks\n" +
-			"review-role profiles and survives config edits, retries and recovery.\n" +
+			"configured review-role profiles and survives config edits, retries and recovery.\n" +
+			"--reviewer selects an independent immutable reviewer harness. Its model and\n" +
+			"effort come from --reviewer-model/--reviewer-effort or agent_config defaults.\n" +
+			"Supported reviewer pins: claude, codex, copilot, grok, opencode, pi. Both\n" +
+			"model and effort must resolve; harnesses without both mechanisms are refused.\n" +
+			"It overrides reviewer routing, including a Pi run pin, without changing the\n" +
+			"primary or fixer. Reruns inherit it unless explicitly replaced.\n" +
 			"Omit flags to reattach; a different selection cannot change an active run.\n\n" +
 			"The calling agent drives AXI approval gates but does not become the pipeline\n" +
 			"agent. The daemon requires a supported native agent binary, the `agent: cursor`\n" +
@@ -212,6 +250,12 @@ func newAxiRunCmd() *cobra.Command {
 		SilenceErrors: true,
 		SilenceUsage:  true,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			// Read --pr-body-file before --intent: both may name stdin, and the
+			// conflict must be refused before either consumes it.
+			prText, err := resolvePRTextFlags(cmd, prTitle, prBodyFile, cmd.Flags().Changed("intent") && intent == "-")
+			if err != nil {
+				return emitError(cmd, 2, err.Error())
+			}
 			resolvedIntent, err := resolveAxiRunIntent(cmd, intent, intentFile)
 			if err != nil {
 				return emitError(cmd, 2, err.Error())
@@ -224,6 +268,8 @@ func newAxiRunCmd() *cobra.Command {
 				"has_launch_nonce":  launchNonce != "",
 				"no_publish_intent": noPublishIntent,
 				"has_closes":        len(closesIssues) > 0,
+				"has_pr_title":      prText.Title != "",
+				"has_pr_body":       prText.Body != "",
 			}, func() error {
 				skipSteps, err := parseSkipSteps(skipValue)
 				if err != nil {
@@ -234,7 +280,7 @@ func newAxiRunCmd() *cobra.Command {
 				if err != nil {
 					return emitError(cmd, 2, err.Error())
 				}
-				return runAxiRunWithLaunchProof(cmd, autoYes, skipSteps, resolvedIntent, baseBranch, noPublishIntent, launchNonce, validationGeneration, wait, profile)
+				return runAxiRunWithPRText(cmd, autoYes, skipSteps, resolvedIntent, baseBranch, noPublishIntent, launchNonce, validationGeneration, wait, prText, profile)
 			})
 		},
 	}
@@ -245,11 +291,15 @@ func newAxiRunCmd() *cobra.Command {
 	cmd.Flags().StringVar(&launchNonce, "launch-nonce", "", "opaque nonce for a daemon-bound pre-drive launch receipt")
 	cmd.Flags().StringVar(&validationGeneration, "validation-generation", "", "opaque generation bound to --launch-nonce proof mode")
 	cmd.Flags().StringVar(&baseBranch, "base-branch", "", "integration branch to open the PR against for this run only (overrides pr.base_branch)")
+	cmd.Flags().String("base-remote", "", "integration remote for this run only (default origin; independent of the fork push target)")
 	cmd.Flags().BoolVar(&noPublishIntent, "no-publish-intent", false, "keep the generated Intent section out of the PR body for this run (tighten-only; full intent still reaches every step prompt except PR drafting)")
 	cmd.Flags().StringArrayVar(&closesIssues, "closes", nil, "issue this PR closes when merged; repeat for multiple issues (42, owner/repo#42, or a nested GitLab project path)")
 	cmd.Flags().String("verification-plan", "", "capture a nonempty UTF-8 verification plan as separate run evidence (new runs only)")
+	bindCallerRestrictionsFlag(cmd)
+	bindPRTextFlags(cmd, &prTitle, &prBodyFile)
 	bindAxiWaitFlag(cmd, &wait)
 	bindPiProfileFlags(cmd, &model, &effort)
+	bindReviewerFlags(cmd)
 	return cmd
 }
 
@@ -257,8 +307,22 @@ func runAxiRun(cmd *cobra.Command, autoYes bool, skipSteps []types.StepName, int
 	return runAxiRunWithLaunchProof(cmd, autoYes, skipSteps, intent, baseBranch, false, "", "", defaultAxiWait)
 }
 
-func runAxiRunWithLaunchProof(cmd *cobra.Command, autoYes bool, skipSteps []types.StepName, intent, baseBranch string, omitIntent bool, launchNonce, validationGeneration string, wait time.Duration, profiles ...*agentcfg.PiProfile) error {
+func runAxiRunWithLaunchProof(cmd *cobra.Command, autoYes bool, skipSteps []types.StepName, intent, baseBranch string, omitIntent bool, launchNonce, validationGeneration string, wait time.Duration, profiles ...agentcfg.RunSelection) error {
+	return runAxiRunWithPRText(cmd, autoYes, skipSteps, intent, baseBranch, omitIntent, launchNonce, validationGeneration, wait, db.RunPRText{}, profiles...)
+}
+
+// runAxiRunWithPRText is runAxiRunWithLaunchProof with the caller-supplied PR
+// text already read and validated by resolvePRTextFlags.
+func runAxiRunWithPRText(cmd *cobra.Command, autoYes bool, skipSteps []types.StepName, intent, baseBranch string, omitIntent bool, launchNonce, validationGeneration string, wait time.Duration, prText db.RunPRText, profiles ...agentcfg.RunSelection) error {
 	profile := agentcfg.OptionalPiProfile(profiles)
+	reviewer := agentcfg.OptionalReviewerProfile(profiles)
+	if reviewer == nil {
+		var err error
+		reviewer, err = reviewerFromFlags(cmd)
+		if err != nil {
+			return emitError(cmd, 2, err.Error())
+		}
+	}
 	if err := profile.ValidateRequest(); err != nil {
 		return emitError(cmd, 2, err.Error())
 	}
@@ -282,7 +346,16 @@ func runAxiRunWithLaunchProof(cmd *cobra.Command, autoYes bool, skipSteps []type
 	if len(closesIssues) > 0 && slices.Contains(skipSteps, types.StepPR) {
 		return emitError(cmd, 2, "--closes cannot be combined with --skip pr: skipping the PR step publishes no closing reference", "Drop pr from --skip, or drop --closes.")
 	}
-	ctx := cmd.Context()
+	if hasRunPRText(prText) && slices.Contains(skipSteps, types.StepPR) {
+		return emitError(cmd, 2, "--pr-title and --pr-body-file cannot be combined with --skip pr: skipping the PR step creates no PR to use them", "Drop pr from --skip, or drop --pr-title and --pr-body-file.")
+	}
+	baseRemote, _ := cmd.Flags().GetString("base-remote")
+	if cmd.Flags().Changed("base-remote") {
+		if err := integration.ValidateRemote(baseRemote); err != nil {
+			return emitError(cmd, 2, err.Error())
+		}
+	}
+	ctx := integration.WithRemote(cmd.Context(), baseRemote)
 	driveCtx, cancel, err := boundAxiWait(ctx, wait)
 	if err != nil {
 		return emitError(cmd, 2, err.Error(), "Pass a positive duration such as --wait 8m")
@@ -293,6 +366,12 @@ func runAxiRunWithLaunchProof(cmd *cobra.Command, autoYes bool, skipSteps []type
 		return emitError(cmd, 1, err.Error(), repoInitHelp(err)...)
 	}
 	defer env.close()
+	if baseRemote != "" {
+		var probe ipc.ProbeTranscriptHomesResult
+		if err := env.client.Call(ipc.MethodProbeBaseRemote, nil, &probe); err != nil || !probe.OK {
+			return emitError(cmd, 2, "daemon does not support --base-remote; update it before submitting this run")
+		}
+	}
 	// Probe before any RPC carries omit_intent: an older daemon would drop
 	// the unknown field silently and publish the intent it was asked to
 	// withhold, so the run is refused instead. An unreadable global config
@@ -309,6 +388,19 @@ func runAxiRunWithLaunchProof(cmd *cobra.Command, autoYes bool, skipSteps []type
 	if err := requireDaemonHonorsClosingIssueRefs(env.client, closesIssues); err != nil {
 		return emitError(cmd, 2, err.Error())
 	}
+	if err := requireDaemonHonorsRunPRText(env.client, prText); err != nil {
+		return emitError(cmd, 2, err.Error())
+	}
+	// The first receipt lookup can already claim a competing run. Capture and
+	// bind restrictions before that lookup, as well as before the push.
+	restrictions, captureErr := captureCallerRestrictions(cmd)
+	if captureErr != nil {
+		return emitError(cmd, 2, captureErr.Error())
+	}
+	if err := requireDaemonCallerRestrictions(env.client, restrictions); err != nil {
+		return emitError(cmd, 2, err.Error())
+	}
+	ctx = callerrestrictions.WithLaunchRecord(ctx, restrictions)
 
 	branch, err := git.CurrentBranch(ctx, ".")
 	if err != nil {
@@ -336,7 +428,7 @@ func runAxiRunWithLaunchProof(cmd *cobra.Command, autoYes bool, skipSteps []type
 		if strings.TrimSpace(validationGeneration) == "" {
 			return emitError(cmd, 2, "--validation-generation is required with --launch-nonce")
 		}
-		receipt, err := claimLaunchReceipt(env.client, env.repo.ID, branch, launchNonce, headSHA, validationGeneration, digestLaunchIntent(intent), baseBranch, omitIntent, profile)
+		receipt, err := claimLaunchReceipt(ctx, env.client, env.repo.ID, branch, launchNonce, headSHA, validationGeneration, digestLaunchIntent(intent), baseBranch, baseRemote, omitIntent, prText, profile, reviewer)
 		if err != nil {
 			return emitError(cmd, 1, fmt.Sprintf("claim launch receipt: %v", err))
 		}
@@ -356,6 +448,12 @@ func runAxiRunWithLaunchProof(cmd *cobra.Command, autoYes bool, skipSteps []type
 			return emitError(cmd, 1, fmt.Sprintf("get active run: %v", err))
 		}
 		if active != nil {
+			if !integration.MatchesRemote(active.BaseRemote, baseRemote) {
+				return emitError(cmd, 2, "active run has a different integration remote; omit --base-remote to reattach")
+			}
+			if !active.ReviewerProfile.Matches(reviewer) {
+				return emitError(cmd, 2, "active run has a different reviewer; omit --reviewer flags to reattach")
+			}
 			if !active.PiProfile.Matches(profile) {
 				return emitError(cmd, 2, "active run has a different Pi profile; omit --model/--effort to reattach")
 			}
@@ -367,13 +465,25 @@ func runAxiRunWithLaunchProof(cmd *cobra.Command, autoYes bool, skipSteps []type
 				return emitError(cmd, 2, err.Error(),
 					"Omit --no-publish-intent to reattach, or abort the active run before starting a new one")
 			}
+			if err := conflictingActiveRunPRText(active, prText); err != nil {
+				return emitError(cmd, 2, err.Error(),
+					"Omit --pr-title and --pr-body-file to reattach, or abort the active run before starting a new one")
+			}
 			runID = active.ID
 		}
 	}
 	if runID != "" && planRequested {
 		return emitError(cmd, 2, "--verification-plan is accepted only when starting a new run; omit it to reattach")
 	}
+	if runID != "" && callerRestrictionsRequested(cmd) {
+		return emitError(cmd, 2, "--caller-restrictions is accepted only when starting a new run; omit it to reattach")
+	}
 	if runID == "" {
+		resolvedReviewer, resolveErr := resolveReviewer(env.client, env.repo.ID, reviewer)
+		if resolveErr != nil {
+			return emitError(cmd, 2, resolveErr.Error())
+		}
+		reviewer = resolvedReviewer
 		if err := configErrorForFreshAxiRun(env, runID); err != nil {
 			return emitError(cmd, 1, err.Error(), repoInitHelp(err)...)
 		}
@@ -429,12 +539,12 @@ func runAxiRunWithLaunchProof(cmd *cobra.Command, autoYes bool, skipSteps []type
 		}
 		var err error
 		if launchNonce != "" {
-			launchReceipt, err = triggerProofRun(ctx, env, branch, headSHA, skipSteps, intent, baseBranch, omitIntent, launchNonce, validationGeneration, planID, closesIssues, profile)
+			launchReceipt, err = triggerProofRun(ctx, env, branch, headSHA, skipSteps, intent, baseBranch, omitIntent, launchNonce, validationGeneration, planID, closesIssues, prText, profile, reviewer)
 			if err == nil {
 				runID = launchReceipt.RunID
 			}
 		} else {
-			runID, err = triggerRun(ctx, env, branch, skipSteps, intent, baseBranch, omitIntent, planID, closesIssues, profile)
+			runID, err = triggerRunWithPRText(ctx, env, branch, skipSteps, intent, baseBranch, omitIntent, planID, closesIssues, prText, profile, reviewer)
 		}
 		if err == nil && planID != "" && runID != planID {
 			err = fmt.Errorf("launched run does not own the captured verification plan")
@@ -560,6 +670,17 @@ func validateAxiRunBaseBranch(ctx context.Context, baseBranch string) error {
 	normalized, err := steps.ValidateRunPRBaseBranchName(baseBranch)
 	if err != nil {
 		return fmt.Errorf("--base-branch: %w", err)
+	}
+	if integration.RequestedRemote(ctx) != "" {
+		destination, err := integration.ResolveRequest(ctx, ".")
+		if err != nil {
+			return err
+		}
+		remote, err := destination.RuntimeURL(ctx, ".")
+		if err != nil {
+			return err
+		}
+		return steps.VerifyRemoteBranchExistsOn(ctx, ".", remote, normalized)
 	}
 	if normalized == "" {
 		return nil
@@ -745,11 +866,36 @@ func freshRunBranchOwnershipState(ctx context.Context, env *axiEnv) *branchsync.
 // the gate to trigger a pipeline, and falls back to a rerun when the push was a
 // no-op (the gate already had this commit). Callers must check for an existing
 // active run first (see activeRunID) and apply pre-flight guards.
-func triggerRun(ctx context.Context, env *axiEnv, branch string, skipSteps []types.StepName, intent, baseBranch string, omitIntent bool, planID string, closesIssues []string, profiles ...*agentcfg.PiProfile) (string, error) {
+func triggerRun(ctx context.Context, env *axiEnv, branch string, skipSteps []types.StepName, intent, baseBranch string, omitIntent bool, planID string, closesIssues []string, profiles ...agentcfg.RunSelection) (string, error) {
+	return triggerRunWithPRText(ctx, env, branch, skipSteps, intent, baseBranch, omitIntent, planID, closesIssues, db.RunPRText{}, profiles...)
+}
+
+// triggerRunWithPRText is triggerRun carrying caller-supplied PR text on the
+// push and on the rerun fallback.
+func triggerRunWithPRText(ctx context.Context, env *axiEnv, branch string, skipSteps []types.StepName, intent, baseBranch string, omitIntent bool, planID string, closesIssues []string, prText db.RunPRText, profiles ...agentcfg.RunSelection) (string, error) {
+	restrictions := callerrestrictions.LaunchRecord(ctx)
+	if err := requireDaemonCallerRestrictions(env.client, restrictions); err != nil {
+		return "", err
+	}
+	if err := env.client.RequireTranscriptHomes(); err != nil {
+		return "", err
+	}
+	homes := runenv.CaptureTranscriptHomes()
+	identity, err := captureSubmissionIdentity(ctx, env.client, ".")
+	if err != nil {
+		return "", err
+	}
 	profile := agentcfg.OptionalPiProfile(profiles)
 	pushOptions := append(formatSkipPushOptions(skipSteps), formatPiProfilePushOptions(profile)...)
+	pushOptions = append(pushOptions, formatReviewerPushOptions(agentcfg.OptionalReviewerProfile(profiles))...)
 	pushOptions = append(pushOptions, formatVerificationPlanPushOptions(planID)...)
 	pushOptions = append(pushOptions, formatClosingIssueRefsPushOptions(closesIssues)...)
+	pushOptions = append(pushOptions, formatPRTextPushOptions(prText)...)
+	pushOptions = append(pushOptions, formatCallerRestrictionsPushOptions(restrictions)...)
+	if remote := integration.RequestedRemote(ctx); remote != "" {
+		pushOptions = append(pushOptions, baseRemotePushOptionPrefix+remote)
+	}
+	pushOptions = append(pushOptions, formatCommitIdentityPushOption(*identity))
 	if opt := formatIntentPushOption(intent); opt != "" {
 		pushOptions = append(pushOptions, opt)
 	}
@@ -788,7 +934,10 @@ func triggerRun(ctx context.Context, env *axiEnv, branch string, skipSteps []typ
 	if _, err := verificationplan.Resolve(env.p.RunInputsDir(), planID, env.repo.ID, branch, submissionHead); err != nil {
 		return "", err
 	}
-	reconciliation, err := gate.ReconcileStaleBranch(ctx, env.p.RepoDir(env.repo.ID), ".", branch, submissionHead, "")
+	resolveUpstream := func() gate.ReconciliationUpstream {
+		return submissionReconciliationUpstream(ctx, env, submissionHead, baseBranch)
+	}
+	reconciliation, err := gate.ReconcileStaleBranch(ctx, env.p.RepoDir(env.repo.ID), ".", branch, submissionHead, "", resolveUpstream)
 	if err != nil {
 		return "", fmt.Errorf("prepare private mirror for %q: %w", branch, err)
 	}
@@ -816,11 +965,17 @@ func triggerRun(ctx context.Context, env *axiEnv, branch string, skipSteps []typ
 	}
 
 	if run, _ := waitForTriggeredRunForHead(ctx, env.client, env.repo.ID, branch, submissionHead, priorRunIDs, triggerWaitTimeout); run != nil {
+		if !run.ReviewerProfile.Matches(agentcfg.OptionalReviewerProfile(profiles)) {
+			return "", fmt.Errorf("triggered run has a conflicting reviewer")
+		}
 		if !run.PiProfile.Matches(profile) {
 			return "", fmt.Errorf("triggered run has a conflicting Pi profile")
 		}
 		if planID != "" && (run.VerificationPlan == nil || run.VerificationPlan.ID != planID) {
 			return "", fmt.Errorf("triggered run has a conflicting verification plan")
+		}
+		if restrictions != nil && run.CallerRestrictionsDigest != restrictions.Digest() {
+			return "", fmt.Errorf("triggered run has conflicting caller restrictions")
 		}
 		return run.ID, nil
 	}
@@ -832,9 +987,16 @@ func triggerRun(ctx context.Context, env *axiEnv, branch string, skipSteps []typ
 	// clean-head evidence because it may have changed while waiting above.
 	var rr ipc.RerunResult
 	params := rerunParams(env.repo.ID, branch, skipSteps, intent, baseBranch)
+	params.TranscriptHomes = homes
+	params.CallerRestrictions = restrictions
+	params.BaseRemote = integration.RequestedRemote(ctx)
+	params.CommitIdentity = identity
 	params.OmitIntent = omitIntent
+	params.FreshLaunch = true
 	params.PiProfile = profile
+	params.ReviewerProfile = agentcfg.OptionalReviewerProfile(profiles)
 	params.ClosingIssueRefs = closesIssues
+	params.PRTitle, params.PRBody = prText.Title, prText.Body
 	params.VerificationPlanID = planID
 	params.CallerHeadSHA, err = rerunCallerHead(ctx)
 	if err != nil {
@@ -849,16 +1011,83 @@ func triggerRun(ctx context.Context, env *axiEnv, branch string, skipSteps []typ
 	return rr.RunID, nil
 }
 
-func claimLaunchReceipt(client *ipc.Client, repoID, branch, launchNonce, submittedHeadSHA, validationGeneration, intentDigest, baseBranch string, omitIntent bool, profiles ...*agentcfg.PiProfile) (*ipc.LaunchReceipt, error) {
+func submissionReconciliationUpstream(ctx context.Context, env *axiEnv, head, requested string) gate.ReconciliationUpstream {
+	var upstreamURL string
+	var err error
+	base := strings.TrimSpace(env.repo.DefaultBranch)
+	if integration.RequestedRemote(ctx) != "" {
+		destination, resolveErr := integration.ResolveRequest(ctx, ".")
+		if resolveErr != nil {
+			return gate.ReconciliationUpstream{}
+		}
+		upstreamURL, err = destination.RuntimeURL(ctx, ".")
+		base = destination.DefaultBranch
+	} else {
+		upstreamURL, err = git.GetRemoteURL(ctx, ".", "origin")
+	}
+	if err != nil || strings.TrimSpace(upstreamURL) == "" {
+		return gate.ReconciliationUpstream{}
+	}
+	if requested = strings.TrimSpace(requested); requested != "" {
+		return gate.ReconciliationUpstream{URL: upstreamURL, BaseBranch: requested}
+	}
+	if base == "" {
+		return gate.ReconciliationUpstream{}
+	}
+	ref := "refs/heads/" + base
+	sha, err := git.LsRemote(ctx, ".", upstreamURL, ref)
+	if err != nil || sha == "" {
+		return gate.ReconciliationUpstream{}
+	}
+	if err := git.FetchRemoteRef(ctx, ".", upstreamURL, ref, sha); err != nil {
+		return gate.ReconciliationUpstream{}
+	}
+	readConfig := func(commit string) (*config.RepoConfig, error) {
+		entry, err := git.Run(ctx, ".", "ls-tree", "--full-tree", commit, "--", ".no-mistakes.yaml")
+		if err != nil {
+			return nil, err
+		}
+		if entry == "" {
+			return &config.RepoConfig{}, nil
+		}
+		content, err := git.ShowFile(ctx, ".", commit, ".no-mistakes.yaml")
+		if err != nil {
+			return nil, err
+		}
+		return config.LoadRepoFromBytes([]byte(content))
+	}
+	trusted, err := readConfig(sha)
+	if err != nil {
+		return gate.ReconciliationUpstream{}
+	}
+	pushed, err := readConfig(head)
+	if err != nil {
+		return gate.ReconciliationUpstream{}
+	}
+	effective := config.EffectiveRepoConfig(pushed, trusted, trusted.AllowRepoCommands)
+	if selected := strings.TrimSpace(effective.PR.BaseBranch); selected != "" {
+		return gate.ReconciliationUpstream{URL: upstreamURL, BaseBranch: selected}
+	}
+	return gate.ReconciliationUpstream{URL: upstreamURL, BaseBranch: base}
+}
+
+func claimLaunchReceipt(ctx context.Context, client *ipc.Client, repoID, branch, launchNonce, submittedHeadSHA, validationGeneration, intentDigest, baseBranch, baseRemote string, omitIntent bool, prText db.RunPRText, profiles ...agentcfg.RunSelection) (*ipc.LaunchReceipt, error) {
 	var result ipc.ClaimLaunchReceiptResult
 	if err := client.Call(ipc.MethodClaimLaunchReceipt, &ipc.ClaimLaunchReceiptParams{
 		RepoID: repoID, Branch: branch, LaunchNonce: launchNonce, PiProfile: agentcfg.OptionalPiProfile(profiles),
+		ReviewerProfile:  agentcfg.OptionalReviewerProfile(profiles),
 		SubmittedHeadSHA: submittedHeadSHA, ValidationGeneration: validationGeneration, IntentDigest: intentDigest, PRBaseBranch: baseBranch, OmitIntent: omitIntent,
+		PRTextDigest:             db.PRTextDigest(prText.Title, prText.Body),
+		CallerRestrictionsDigest: callerrestrictions.LaunchRecord(ctx).Digest(),
+		BaseRemote:               baseRemote,
 	}, &result); err != nil {
 		return nil, err
 	}
 	if result.Receipt != nil && !result.Receipt.PiProfile.Matches(agentcfg.OptionalPiProfile(profiles)) {
 		return nil, fmt.Errorf("launch receipt has a conflicting Pi profile")
+	}
+	if result.Receipt != nil && !result.Receipt.ReviewerProfile.Matches(agentcfg.OptionalReviewerProfile(profiles)) {
+		return nil, fmt.Errorf("launch receipt has a conflicting reviewer")
 	}
 	return result.Receipt, nil
 }
@@ -866,11 +1095,30 @@ func claimLaunchReceipt(client *ipc.Client, repoID, branch, launchNonce, submitt
 // triggerProofRun captures the immutable submitted commit and waits only for
 // the matching nonce-bound receipt. Ordinary active-run heuristics never prove
 // strict launch identity.
-func triggerProofRun(ctx context.Context, env *axiEnv, branch, headSHA string, skipSteps []types.StepName, intent, baseBranch string, omitIntent bool, launchNonce, validationGeneration, planID string, closesIssues []string, profiles ...*agentcfg.PiProfile) (*ipc.LaunchReceipt, error) {
+func triggerProofRun(ctx context.Context, env *axiEnv, branch, headSHA string, skipSteps []types.StepName, intent, baseBranch string, omitIntent bool, launchNonce, validationGeneration, planID string, closesIssues []string, prText db.RunPRText, profiles ...agentcfg.RunSelection) (*ipc.LaunchReceipt, error) {
+	restrictions := callerrestrictions.LaunchRecord(ctx)
+	if err := requireDaemonCallerRestrictions(env.client, restrictions); err != nil {
+		return nil, err
+	}
+	if err := env.client.RequireTranscriptHomes(); err != nil {
+		return nil, err
+	}
+	homes := runenv.CaptureTranscriptHomes()
 	profile := agentcfg.OptionalPiProfile(profiles)
+	identity, err := captureSubmissionIdentity(ctx, env.client, ".")
+	if err != nil {
+		return nil, err
+	}
 	pushOptions := append(formatSkipPushOptions(skipSteps), formatPiProfilePushOptions(profile)...)
+	pushOptions = append(pushOptions, formatReviewerPushOptions(agentcfg.OptionalReviewerProfile(profiles))...)
 	pushOptions = append(pushOptions, formatVerificationPlanPushOptions(planID)...)
 	pushOptions = append(pushOptions, formatClosingIssueRefsPushOptions(closesIssues)...)
+	pushOptions = append(pushOptions, formatPRTextPushOptions(prText)...)
+	pushOptions = append(pushOptions, formatCallerRestrictionsPushOptions(restrictions)...)
+	if remote := integration.RequestedRemote(ctx); remote != "" {
+		pushOptions = append(pushOptions, baseRemotePushOptionPrefix+remote)
+	}
+	pushOptions = append(pushOptions, formatCommitIdentityPushOption(*identity))
 	pushOptions = append(pushOptions,
 		formatIntentPushOption(intent),
 		formatLaunchNoncePushOption(launchNonce),
@@ -892,29 +1140,34 @@ func triggerProofRun(ctx context.Context, env *axiEnv, branch, headSHA string, s
 		}
 		return nil, fmt.Errorf("push %q to gate: %w", branch, pushErr)
 	}
-	if receipt, err := waitForLaunchReceipt(ctx, env.client, env.repo.ID, branch, launchNonce, headSHA, validationGeneration, intent, baseBranch, omitIntent, triggerWaitTimeout, profile); err != nil {
+	if receipt, err := waitForLaunchReceipt(ctx, env.client, env.repo.ID, branch, launchNonce, headSHA, validationGeneration, intent, baseBranch, omitIntent, prText, triggerWaitTimeout, profiles...); err != nil {
 		return nil, err
 	} else if receipt != nil {
 		return receipt, nil
 	}
 	var result ipc.StartFreshRunResult
 	if err := env.client.Call(ipc.MethodStartFreshRun, &ipc.StartFreshRunParams{
-		RepoID: env.repo.ID, Branch: branch, HeadSHA: headSHA, SkipSteps: skipSteps,
+		CallerRestrictions: restrictions,
+		CommitIdentity:     identity,
+		TranscriptHomes:    homes,
+		BaseRemote:         integration.RequestedRemote(ctx),
+		RepoID:             env.repo.ID, Branch: branch, HeadSHA: headSHA, SkipSteps: skipSteps,
 		Intent: intent, LaunchNonce: launchNonce, ValidationGeneration: validationGeneration, PRBaseBranch: baseBranch, OmitIntent: omitIntent, PiProfile: profile, VerificationPlanID: planID,
-		ClosingIssueRefs: closesIssues,
+		ClosingIssueRefs: closesIssues, PRTitle: prText.Title, PRBody: prText.Body,
+		ReviewerProfile: agentcfg.OptionalReviewerProfile(profiles),
 	}, &result); err != nil {
 		return nil, fmt.Errorf("start fresh run: %w", err)
 	}
 	return &result.Receipt, nil
 }
 
-func waitForLaunchReceipt(ctx context.Context, client *ipc.Client, repoID, branch, launchNonce, submittedHeadSHA, validationGeneration, intent, baseBranch string, omitIntent bool, timeout time.Duration, profiles ...*agentcfg.PiProfile) (*ipc.LaunchReceipt, error) {
+func waitForLaunchReceipt(ctx context.Context, client *ipc.Client, repoID, branch, launchNonce, submittedHeadSHA, validationGeneration, intent, baseBranch string, omitIntent bool, prText db.RunPRText, timeout time.Duration, profiles ...agentcfg.RunSelection) (*ipc.LaunchReceipt, error) {
 	deadline := time.NewTimer(timeout)
 	defer deadline.Stop()
 	poll := time.NewTicker(150 * time.Millisecond)
 	defer poll.Stop()
 	for {
-		receipt, err := claimLaunchReceipt(client, repoID, branch, launchNonce, submittedHeadSHA, validationGeneration, digestLaunchIntent(intent), baseBranch, omitIntent, profiles...)
+		receipt, err := claimLaunchReceipt(ctx, client, repoID, branch, launchNonce, submittedHeadSHA, validationGeneration, digestLaunchIntent(intent), baseBranch, integration.RequestedRemote(ctx), omitIntent, prText, profiles...)
 		if err != nil {
 			return nil, err
 		}
@@ -1030,7 +1283,7 @@ func conflictingActiveRunOmitIntent(run *ipc.RunInfo, requested bool) error {
 // emitLaunchReceipt writes the proof before driveRun subscribes, so callers
 // retain the daemon-authored binding even if later driving blocks or fails.
 func emitLaunchReceipt(cmd *cobra.Command, receipt ipc.LaunchReceipt) {
-	emitDoc(cmd, toon.Field{Key: "launch_receipt", Value: toon.NewObject(
+	fields := []toon.Field{
 		toon.Field{Key: "run_id", Value: receipt.RunID},
 		toon.Field{Key: "disposition", Value: receipt.Disposition},
 		toon.Field{Key: "launch_nonce", Value: receipt.LaunchNonce},
@@ -1039,7 +1292,15 @@ func emitLaunchReceipt(cmd *cobra.Command, receipt ipc.LaunchReceipt) {
 		toon.Field{Key: "head_sha", Value: receipt.HeadSHA},
 		toon.Field{Key: "submitted_head_sha", Value: receipt.SubmittedHeadSHA},
 		toon.Field{Key: "intent_digest", Value: receipt.IntentDigest},
-	)})
+	}
+	if receipt.ReviewerProfile != nil {
+		fields = append(fields, toon.Field{Key: "reviewer_profile", Value: toon.NewObject(
+			toon.Field{Key: "agent", Value: string(receipt.ReviewerProfile.Agent)},
+			toon.Field{Key: "model", Value: receipt.ReviewerProfile.Model},
+			toon.Field{Key: "effort", Value: string(receipt.ReviewerProfile.Effort)},
+		)})
+	}
+	emitDoc(cmd, toon.Field{Key: "launch_receipt", Value: toon.NewObject(fields...)})
 }
 
 // driveRun subscribes to a run and reconciles authoritative state on transition
@@ -1057,11 +1318,15 @@ func emitLaunchReceipt(cmd *cobra.Command, receipt ipc.LaunchReceipt) {
 // does a gate holding an open review question or an unreadable question history
 // (pipeline.HasUnansweredReviewQuestion / HasUnreadableReviewQuestionHistory).
 //
-// The CI step monitors an open PR until a human merges or closes it (a live
-// status the TUI shows), so it never reaches a terminal state on its own. An
-// agent driving the run must not block on that human action, so once CI checks
-// pass driveRun returns with ciReady=true: the change is validated and the PR is
-// ready for a human to merge. The daemon keeps monitoring in the background.
+// The CI step keeps monitoring an open PR until a human merges or closes it, or
+// explicitly hands it off (a live status the TUI shows), so it never reaches a
+// terminal state on its own by default. An agent driving the run must not block
+// on that human action, so
+// once CI checks pass driveRun returns with ciReady=true: the change is
+// validated and the PR is ready for a human to merge. The daemon keeps
+// monitoring in the background. Under the opt-in ci.release_after_checks_pass
+// the step finishes there instead and the run completes, so driveRun returns
+// the terminal checks-passed outcome.
 func driveRun(ctx context.Context, progress io.Writer, client *ipc.Client, socketPath, runID string, autoApprove bool) (run *ipc.RunInfo, ciReady bool, err error) {
 	return driveRunSelected(ctx, progress, client, socketPath, runID, autoApprove, false)
 }
@@ -1099,6 +1364,10 @@ func driveRunScoped(ctx context.Context, progress io.Writer, client *ipc.Client,
 		}
 		if gate, ok := rv.awaitingStep(); ok {
 			if !autoApprove {
+				return run, false, nil
+			}
+			if pipeline.HasReviewFixRoundLimit(gate.FindingsJSON) {
+				fmt.Fprintf(progress, "%s: total fix-round budget exhausted; --yes leaves the remaining findings awaiting an explicit response\n", gate.Name)
 				return run, false, nil
 			}
 			if pipeline.HasProtectedPathRefusal(gate.FindingsJSON) {
@@ -1149,7 +1418,7 @@ func driveRunScoped(ctx context.Context, progress io.Writer, client *ipc.Client,
 			if action == types.ActionFix {
 				fixedSteps[gate.Name] = true
 			}
-			if _, err := sendRespond(client, runID, types.StepName(gate.Name), action, findingIDs, nil, nil, nil, ""); err != nil {
+			if _, err := sendRespond(client, runID, types.StepName(gate.Name), action, findingIDs, nil, nil, nil, "", types.ResponseOriginAutoYes); err != nil {
 				return nil, false, fmt.Errorf("auto-resolve %s: %w", gate.Name, err)
 			}
 			pendingGate = gateKey
@@ -1254,16 +1523,23 @@ func getRunInfo(ctx context.Context, socketPath, runID string) (*ipc.RunInfo, er
 // what it recorded. A response the daemon refused is returned as a
 // *respondRefusalError - the gate is still parked and the response can be
 // corrected.
-func sendRespond(client *ipc.Client, runID string, step types.StepName, action types.ApprovalAction, findingIDs, ignoreFindingIDs []string, instructions map[string]string, added []types.Finding, approvalReason string) (ipc.RespondResult, error) {
+func sendRespond(client *ipc.Client, runID string, step types.StepName, action types.ApprovalAction, findingIDs, ignoreFindingIDs []string, instructions map[string]string, added []types.Finding, approvalReason string, origin types.ResponseOrigin, coverage ...*ipc.CoverageBinding) (ipc.RespondResult, error) {
 	params := &ipc.RespondParams{
+		Origin:           origin,
 		RunID:            runID,
 		Step:             step,
 		Action:           action,
 		FindingIDs:       findingIDs,
 		IgnoreFindingIDs: ignoreFindingIDs,
 		Instructions:     instructions,
-		AddedFindings:    added,
-		ApprovalReason:   approvalReason,
+		// axi is the agent-driver surface: its --instructions are the
+		// driving agent's fix guidance, never the user's own decision.
+		InstructionsFromDriver: len(instructions) > 0,
+		AddedFindings:          added,
+		ApprovalReason:         approvalReason,
+	}
+	if len(coverage) == 1 {
+		params.Coverage = coverage[0]
 	}
 	var result ipc.RespondResult
 	if err := client.Call(ipc.MethodRespond, params, &result); err != nil {
@@ -1337,8 +1613,8 @@ func respondDispositionFields(result ipc.RespondResult) []toon.Field {
 // renderDriveResult prints the run snapshot plus one of: the active gate (exit
 // 0, a normal decision point), a checks-passed outcome (exit 0, CI readiness is
 // established by green checks or the trusted no_ci declaration and the PR is
-// ready for a human to merge), or the terminal outcome (exit 0 when passed,
-// exit 1 when blocked, failed, or cancelled). Successful outcomes also carry
+// ready for a human to merge), or the terminal outcome (exit 0 when passed or
+// handed off, exit 1 when blocked, failed, or cancelled). Successful outcomes also carry
 // the fixes the pipeline applied and reporting instructions, so the agent
 // closes the loop with the user instead of stopping at "it passed". lead
 // fields, when given, open the document ahead of the run object, so a command
@@ -1392,6 +1668,31 @@ func renderDriveResultForRun(cmd *cobra.Command, run *ipc.RunInfo, ciReady bool,
 		return nil
 	}
 
+	// The opt-in release verdict: only ci.release_after_checks_pass ends the run
+	// at its checks verdict and releases the branch, so this shape reports the
+	// same outcome word with the released contract instead of the
+	// still-monitoring one.
+	if rv.Status == string(types.RunChecksPassed) {
+		activity := cimonitor.FromAuthoritative(rv.CIReady, rv.CIReadyNoCI, nil)
+		fields = append(fields, toon.Field{Key: "outcome", Value: qualifyOutcome("checks-passed", rv)})
+		fixes := rv.fixRows()
+		fields = appendFixesField(fields, fixes)
+		help := append([]string{checksPassedMergeLine(rv, activity)}, successReportHelp(fixes)...)
+		if rv.CIOverrideReason != "" {
+			help = append(help, fmt.Sprintf("A human approved past a live CI failure: %s", rv.CIOverrideReason))
+		}
+		if rv.TestOverrideReason != "" {
+			help = append(help, "Report the approved Test exception, not a clean Test pass: "+rv.TestOverrideReason)
+		}
+		if hasBranchSync {
+			help = append(help, branchSyncAgentGuidance)
+		}
+		help = cloneScopedNote(append(help, releasedChecksPassedGuidance))
+		fields = append(fields, toon.Field{Key: "help", Value: help})
+		emitDoc(cmd, fields...)
+		return nil
+	}
+
 	if gate, ok := rv.awaitingStep(); ok {
 		fields = append(fields, gateFieldsForRun(gate, runID)...)
 		emitDoc(cmd, fields...)
@@ -1403,10 +1704,13 @@ func renderDriveResultForRun(cmd *cobra.Command, run *ipc.RunInfo, ciReady bool,
 		fields = append(fields, toon.Field{Key: "error", Value: *run.Error})
 	}
 
-	if rv.Status == string(types.RunCompleted) {
+	if rv.Status == string(types.RunCompleted) || rv.Status == string(types.RunHandedOff) {
 		fixes := rv.fixRows()
 		fields = appendFixesField(fields, fixes)
 		var help []string
+		if rv.Status == string(types.RunHandedOff) {
+			help = append(help, "Green CI monitoring ended explicitly for human review; the PR remains open and was not merged or cancelled.")
+		}
 		if rv.CIOverrideReason != "" {
 			help = append(help, fmt.Sprintf("A human approved past a live CI failure: %s", rv.CIOverrideReason))
 		}
@@ -1450,6 +1754,20 @@ func renderDriveResultForRun(cmd *cobra.Command, run *ipc.RunInfo, ciReady bool,
 	return &exitError{code: 1}
 }
 
+// checksPassedMergeLine is the shared "checks passed, the PR is ready for a
+// human to merge" sentence, used both at the opt-in monitor's stopping point
+// and by a run that reached its validation verdict and released the lane.
+func checksPassedMergeLine(rv runView, activity cimonitor.Activity) string {
+	merge := "CI checks passed - the PR is ready. Ask the user to review and merge it."
+	if activity.DeclaredNoCI {
+		merge = "Repository declares no CI (no_ci: true on the trusted default branch) and no checks are registered - treated as all checks passed. Ask the user to review and merge it."
+	}
+	if rv.PRURL != "" {
+		merge = fmt.Sprintf("%s: %s", strings.TrimSuffix(merge, "."), rv.PRURL)
+	}
+	return merge
+}
+
 // appendFixesField adds a fixes table when the pipeline applied any fixes.
 func appendFixesField(fields []toon.Field, fixes []fixRow) []toon.Field {
 	if len(fixes) == 0 {
@@ -1470,15 +1788,20 @@ func successReportHelp(fixes []fixRow) []string {
 	return help
 }
 
+// legacyApprovalReasonRefusal is what a daemon that predates `--action abort`
+// answers to the reason an abort carries: it only accepted one for a Test
+// approval. It refused before recording anything, so the gate stays parked.
+const legacyApprovalReasonRefusal = "an approval reason applies only to Test approval"
+
 func newAxiRespondCmd() *cobra.Command {
-	var action, step, findings, ignore, instructions, addFinding, reason, runID string
+	var action, step, findings, ignore, instructions, instructionsFile, addFinding, addFindingFile, reason, runID string
 	var autoYes bool
 	var wait time.Duration
 
 	cmd := &cobra.Command{
 		Use:   "respond",
 		Short: "Answer the current approval gate and continue the run",
-		Long: "Sends approve/fix/skip for the step currently awaiting approval, then\n" +
+		Long: "Sends approve/fix/skip/abort/complete-coverage for the step currently awaiting approval, then\n" +
 			"blocks until the next gate, CI-ready decision point, or final outcome.\n" +
 			"With no flags it answers the active run on the current branch. Pass\n" +
 			"--run <id> to answer a specific run by its id from anywhere - including\n" +
@@ -1491,6 +1814,19 @@ func newAxiRespondCmd() *cobra.Command {
 			"--ignore is refused too: reverting an applied fix is out of scope for a gate\n" +
 			"response. The recorded dispositions (fixed, ignored, kept) are echoed in the\n" +
 			"output.\n\n" +
+			"With --action abort, the operator rejects the parked gate: the round is\n" +
+			"recorded as declined, the step fails as \"aborted by user: <reason>\", and the\n" +
+			"run ends failed. --reason is required and is kept in the step error and the\n" +
+			"run error. No fix round starts and nothing is approved or pushed. Saved\n" +
+			"commits, findings and evidence stay available, but the failed run removes its\n" +
+			"worktree, so save any uncommitted edits first. Return branch custody through\n" +
+			"the structured branch_sync next_action in the output. Unlike `axi abort`,\n" +
+			"which cancels whatever the run is doing, this records a rejection at one\n" +
+			"gate and is refused unless the run is parked there.\n\n" +
+			"Warning: inline text is expanded by your shell; backticks can execute commands\n" +
+			"and silently replace content. Use --instructions-file or --add-finding-file\n" +
+			"for text containing backticks, quotes, or newlines. Use --instructions - or --add-finding - to read\n" +
+			"stdin until EOF, cancellation, or --wait; file paths are literal (including '-').\n\n" +
 			"--wait bounds this hold (default 8m) so an agent harness with a 10-minute\n" +
 			"tool cap gets a structured return instead of an unbounded hang. Elapsed wait\n" +
 			"is not a failed run: inspect with axi status and reattach. A slow live daemon\n" +
@@ -1505,46 +1841,52 @@ func newAxiRespondCmd() *cobra.Command {
 				"auto_yes": autoYes,
 			}, func() error {
 				return runAxiRespond(cmd, respondArgs{
-					action:       action,
-					step:         step,
-					findings:     findings,
-					ignore:       ignore,
-					instructions: instructions,
-					addFinding:   addFinding,
-					reason:       reason,
-					runID:        strings.TrimSpace(runID),
-					runFlagSet:   cmd.Flags().Changed("run"),
-					autoYes:      autoYes,
-					wait:         wait,
+					action:           action,
+					step:             step,
+					findings:         findings,
+					ignore:           ignore,
+					instructions:     instructions,
+					instructionsFile: instructionsFile,
+					addFinding:       addFinding,
+					addFindingFile:   addFindingFile,
+					reason:           reason,
+					autoYes:          autoYes,
+					wait:             wait,
+					runID:            strings.TrimSpace(runID),
+					runFlagSet:       cmd.Flags().Changed("run"),
 				})
 			})
 		},
 	}
-	cmd.Flags().StringVar(&action, "action", "", "approve | fix | skip (required)")
+	cmd.Flags().StringVar(&action, "action", "", "approve | fix | skip | abort | complete-coverage (required)")
 	cmd.Flags().StringVar(&runID, "run", "", "answer this run id directly, without resolving the current branch or worktree")
 	cmd.Flags().StringVar(&step, "step", "", "step to respond to (default: the step awaiting approval)")
 	cmd.Flags().StringVar(&findings, "findings", "", "comma-separated finding IDs to fix (with --action fix)")
 	cmd.Flags().StringVar(&ignore, "ignore", "", "comma-separated finding IDs to decline (with --action fix); every finding the gate shows must be in --findings or --ignore unless an earlier round of this step already decided it, and a finding that round chose to fix cannot be declined")
-	cmd.Flags().StringVar(&instructions, "instructions", "", "guidance applied to the selected findings (with --action fix)")
-	cmd.Flags().StringVar(&reason, "reason", "", "exception reason preserved with Test approval (with --action approve)")
-	cmd.Flags().StringVar(&addFinding, "add-finding", "", "JSON finding object to add and fix (with --action fix)")
+	cmd.Flags().StringVar(&instructions, "instructions", "", "guidance applied to selected findings; '-' reads stdin (exclusive with --instructions-file)")
+	cmd.Flags().StringVar(&instructionsFile, "instructions-file", "", "read fix guidance from a file (exclusive with --instructions)")
+	cmd.Flags().StringVar(&reason, "reason", "", "reason preserved with a Test approval exception (--step test --action approve), and required with --action abort")
+	cmd.Flags().StringVar(&addFinding, "add-finding", "", "JSON finding object to add and fix; '-' reads stdin (exclusive with --add-finding-file)")
+	cmd.Flags().StringVar(&addFindingFile, "add-finding-file", "", "read JSON finding object from a file (exclusive with --add-finding)")
 	cmd.Flags().BoolVarP(&autoYes, "yes", "y", false, "auto-resolve subsequent eligible gates until a decision point or outcome; protected-path and Test unvalidated-work refusals require an explicit response, and an open review question requires `axi answer`")
 	bindAxiWaitFlag(cmd, &wait)
 	return cmd
 }
 
 type respondArgs struct {
-	action       string
-	step         string
-	findings     string
-	ignore       string
-	instructions string
-	addFinding   string
-	reason       string
-	runID        string
-	runFlagSet   bool
-	autoYes      bool
-	wait         time.Duration
+	action           string
+	step             string
+	findings         string
+	ignore           string
+	instructions     string
+	instructionsFile string
+	addFinding       string
+	addFindingFile   string
+	reason           string
+	autoYes          bool
+	wait             time.Duration
+	runID            string
+	runFlagSet       bool
 }
 
 func runAxiRespond(cmd *cobra.Command, ra respondArgs) error {
@@ -1565,13 +1907,39 @@ func runAxiRespond(cmd *cobra.Command, ra respondArgs) error {
 	respondCmd := "no-mistakes axi respond" + runFlag(ra.runID)
 	act := types.ApprovalAction(strings.TrimSpace(ra.action))
 	switch act {
-	case types.ActionApprove, types.ActionFix, types.ActionSkip:
+	case types.ActionApprove, types.ActionFix, types.ActionSkip, types.ActionAbort, types.ActionCompleteCoverage:
 	case "":
 		return emitError(cmd, 2, "--action is required",
-			"Run `"+respondCmd+" --action approve|fix|skip`")
+			"Run `"+respondCmd+" --action approve|fix|skip|abort`")
 	default:
 		return emitError(cmd, 2, fmt.Sprintf("unknown action %q", ra.action),
-			"Valid actions: approve, fix, skip")
+			"Valid actions: approve, fix, skip, abort, complete-coverage")
+	}
+	if act == types.ActionCompleteCoverage && (ra.autoYes || ra.findings != "" || ra.ignore != "" || ra.instructions != "" || ra.addFinding != "" || ra.reason != "") {
+		return emitError(cmd, 2, "complete-coverage cannot approve subsequent gates or change findings")
+	}
+
+	instructionsStdin := cmd.Flags().Changed("instructions") && ra.instructions == "-"
+	findingStdin := cmd.Flags().Changed("add-finding") && ra.addFinding == "-"
+	if instructionsStdin && findingStdin {
+		return emitError(cmd, 2, "only one respond input may read stdin")
+	}
+	resolvedInstructions, err := resolveAxiRespondInput(driveCtx, cmd, "instructions", ra.instructions, ra.instructionsFile)
+	if err != nil {
+		if isAxiWaitElapsed(ctx, driveCtx, err) {
+			return emitAxiWaitElapsedForRun(cmd, ra.wait, ra.runID, respondCmd+" --action approve|fix|skip")
+		}
+		return emitError(cmd, 2, err.Error())
+	}
+	resolvedFinding, err := resolveAxiRespondInput(driveCtx, cmd, "add-finding", ra.addFinding, ra.addFindingFile)
+	if err != nil {
+		if isAxiWaitElapsed(ctx, driveCtx, err) {
+			return emitAxiWaitElapsedForRun(cmd, ra.wait, ra.runID, respondCmd+" --action approve|fix|skip")
+		}
+		return emitError(cmd, 2, err.Error())
+	}
+	if act != types.ActionFix && (cmd.Flags().Changed("instructions-file") || cmd.Flags().Changed("add-finding-file")) {
+		return emitError(cmd, 2, "--instructions-file and --add-finding-file apply only to --action fix")
 	}
 
 	var env *axiEnv
@@ -1643,8 +2011,18 @@ func runAxiRespond(cmd *cobra.Command, ra respondArgs) error {
 		stepName = types.StepName(gate.Name)
 	}
 
-	if ra.reason != "" && (act != types.ActionApprove || stepName != types.StepTest) {
-		return emitError(cmd, 2, "--reason applies only to --action approve on the Test step")
+	reason := ra.reason
+	if act == types.ActionAbort {
+		reason = strings.TrimSpace(reason)
+		if reason == "" {
+			return emitError(cmd, 2, "--action abort requires --reason <text>: the rejection is recorded with the operator's reason",
+				"Run `"+respondCmd+" --action abort --reason \"why this gate is rejected\"`")
+		}
+	} else if ra.reason != "" && (act != types.ActionApprove || stepName != types.StepTest) {
+		return emitError(cmd, 2, "--reason applies only to --action approve on the Test step, or to --action abort")
+	}
+	if act == types.ActionCompleteCoverage && stepName != types.StepReview {
+		return emitError(cmd, 2, "complete-coverage applies only to a parked Review")
 	}
 
 	findingIDs := splitCSV(ra.findings)
@@ -1653,18 +2031,21 @@ func runAxiRespond(cmd *cobra.Command, ra respondArgs) error {
 	var added []types.Finding
 
 	if act == types.ActionFix {
-		if len(findingIDs) == 0 && ra.addFinding == "" && len(ignoreIDs) == 0 {
+		if len(findingIDs) == 0 && resolvedFinding == "" && len(ignoreIDs) == 0 {
 			return emitError(cmd, 2, "--action fix requires --findings <id,...>, --ignore <id,...>, or --add-finding <json>",
 				"Run `no-mistakes axi status"+runFlag(ra.runID)+"` to list finding IDs")
 		}
-		if note := strings.TrimSpace(ra.instructions); note != "" && len(findingIDs) > 0 {
+		if strings.TrimSpace(resolvedInstructions) != "" && len(findingIDs) > 0 {
+			if !cmd.Flags().Changed("instructions-file") && ra.instructions != "-" {
+				resolvedInstructions = strings.TrimSpace(resolvedInstructions) // retain inline behavior
+			}
 			instructions = make(map[string]string, len(findingIDs))
 			for _, id := range findingIDs {
-				instructions[id] = note
+				instructions[id] = resolvedInstructions
 			}
 		}
-		if ra.addFinding != "" {
-			f, err := parseAddFinding(ra.addFinding)
+		if resolvedFinding != "" {
+			f, err := parseAddFinding(resolvedFinding)
 			if err != nil {
 				return emitError(cmd, 2, fmt.Sprintf("invalid --add-finding: %v", err),
 					`Expected a JSON object, e.g. {"description":"...","action":"auto-fix"}`)
@@ -1675,11 +2056,26 @@ func runAxiRespond(cmd *cobra.Command, ra respondArgs) error {
 		return emitError(cmd, 2, "--findings and --ignore apply only to --action fix")
 	}
 
-	result, err := sendRespond(env.client, runID, stepName, act, findingIDs, ignoreIDs, instructions, added, ra.reason)
+	var coverage *ipc.CoverageBinding
+	if act == types.ActionCompleteCoverage {
+		for _, s := range run.Steps {
+			if s.StepName == stepName {
+				coverage = &ipc.CoverageBinding{HeadSHA: run.HeadSHA, StepResultID: s.ID, RoundID: s.LatestRoundID}
+			}
+		}
+		if coverage == nil || coverage.RoundID == "" {
+			return emitError(cmd, 1, "daemon did not provide a bound review round for coverage continuation")
+		}
+	}
+	result, err := sendRespond(env.client, runID, stepName, act, findingIDs, ignoreIDs, instructions, added, reason, types.ResponseOriginInteractive, coverage)
 	if err != nil {
 		var refusal *respondRefusalError
 		if errors.As(err, &refusal) {
 			return emitError(cmd, 2, refusal.refusal, refusal.helpLines(ra.runID)...)
+		}
+		if act == types.ActionAbort && strings.Contains(err.Error(), legacyApprovalReasonRefusal) {
+			return emitError(cmd, 1, "the running daemon is too old to record an abort reason; nothing was recorded",
+				"A plain `no-mistakes daemon restart` refuses while runs are active and lists every run, in all repositories, that a restart would interrupt: read that list, then run `no-mistakes daemon restart --force` so the current binary serves it, and send the abort again")
 		}
 		return emitError(cmd, 1, fmt.Sprintf("respond to %s: %v", stepName, err))
 	}
@@ -1688,6 +2084,13 @@ func runAxiRespond(cmd *cobra.Command, ra respondArgs) error {
 	// outcome, or the bounded wait elapsing - so a driver always sees the
 	// dispositions of the decision it just made.
 	lead := respondDispositionFields(result)
+	if act == types.ActionAbort {
+		lead = append(lead, toon.Field{Key: "rejected", Value: toon.NewObject(
+			toon.Field{Key: "run", Value: runID},
+			toon.Field{Key: "step", Value: string(stepName)},
+			toon.Field{Key: "reason", Value: reason},
+		)})
+	}
 
 	// Let the executor consume the response before we re-read state, so we
 	// don't immediately observe the same gate we just answered.

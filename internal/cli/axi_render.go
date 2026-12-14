@@ -2,6 +2,7 @@ package cli
 
 import (
 	"fmt"
+	"log/slog"
 	"reflect"
 	"strings"
 	"time"
@@ -13,6 +14,7 @@ import (
 	"github.com/kunchenguid/no-mistakes/internal/ipc"
 	"github.com/kunchenguid/no-mistakes/internal/pipeline"
 	"github.com/kunchenguid/no-mistakes/internal/pipeline/steps"
+	"github.com/kunchenguid/no-mistakes/internal/quotarouting"
 	"github.com/kunchenguid/no-mistakes/internal/types"
 	"github.com/kunchenguid/no-mistakes/internal/verificationplan"
 	"github.com/spf13/cobra"
@@ -91,37 +93,42 @@ type fixRow struct {
 // stepView is a render-ready view of a single pipeline step, decoupled from
 // whether it came from the daemon (ipc) or the local database.
 type stepView struct {
-	ID               string
-	Name             string
-	Status           string
-	DurationMS       int64
-	WorkScope        string
-	FindingsJSON     string
-	FixSummaries     []string
-	StartedAt        *int64
-	RoundStartedAt   *int64
-	LastActivityAt   *int64
-	LastActivity     string
-	AgentPID         *int
-	RoundCount       int
-	FixRoundCount    int
-	AutoFixLimit     int
-	PendingFixSource string
-	QuietWarning     time.Duration
-	SkipReason       string
+	ID                string
+	Name              string
+	Status            string
+	DurationMS        int64
+	WorkScope         string
+	FindingsJSON      string
+	FixSummaries      []string
+	StartedAt         *int64
+	RoundStartedAt    *int64
+	LastActivityAt    *int64
+	LastActivity      string
+	AgentPID          *int
+	RoundCount        int
+	FixRoundCount     int
+	AutoFixRoundCount int
+	AutoFixLimit      int
+	PendingFixSource  string
+	QuietWarning      time.Duration
+	SkipReason        string
 }
 
 // runView is a render-ready view of a pipeline run.
 type runView struct {
 	PiProfile        *agentcfg.PiProfile
+	ReviewerProfile  *agentcfg.ReviewerProfile
 	VerificationPlan *verificationplan.Snapshot
-	ID               string
-	Branch           string
-	Status           string
-	HeadSHA          string
-	PRURL            string
-	CIReady          bool
-	CIReadyNoCI      bool
+	// QuotaRouting is the run's parsed quota-aware ordering record, nil when
+	// the feature was off for this run.
+	QuotaRouting *quotarouting.Record
+	ID           string
+	Branch       string
+	Status       string
+	HeadSHA      string
+	PRURL        string
+	CIReady      bool
+	CIReadyNoCI  bool
 	// AwaitingAgentSince is the unix-seconds time the run parked at a gate
 	// awaiting the driving agent, or nil when the run is not parked. It powers
 	// the top-level parked signal in the run object.
@@ -133,6 +140,8 @@ type runView struct {
 	// genuinely green run in agent-facing output.
 	CIOverrideReason   string
 	TestOverrideReason string
+	RetryOf            *ipc.RunRetryInfo
+	RetriedBy          string
 }
 
 func runViewFromIPC(r *ipc.RunInfo) runView {
@@ -147,27 +156,36 @@ func runViewFromIPC(r *ipc.RunInfo) runView {
 		CIOverrideReason:   r.CIOverrideReason,
 		TestOverrideReason: r.TestOverrideReason,
 		PiProfile:          r.PiProfile,
+		ReviewerProfile:    r.ReviewerProfile,
 		VerificationPlan:   r.VerificationPlan,
+		RetryOf:            r.RetryOf,
+		RetriedBy:          r.RetriedBy,
+	}
+	if payload, err := quotarouting.ParseRecord(r.QuotaRouting); err != nil {
+		slog.Warn("run carries an unreadable quota routing record", "run", r.ID, "error", err)
+	} else if payload != nil {
+		rv.QuotaRouting = payload
 	}
 	if r.PRURL != nil {
 		rv.PRURL = *r.PRURL
 	}
 	for _, s := range r.Steps {
 		sv := stepView{
-			ID:               s.ID,
-			Name:             string(s.StepName),
-			Status:           string(s.Status),
-			FixSummaries:     s.FixSummaries,
-			StartedAt:        s.StartedAt,
-			RoundStartedAt:   s.RoundStartedAt,
-			LastActivityAt:   s.LastActivityAt,
-			AgentPID:         s.AgentPID,
-			RoundCount:       s.RoundCount,
-			FixRoundCount:    s.FixRoundCount,
-			AutoFixLimit:     s.AutoFixLimit,
-			PendingFixSource: s.PendingFixSource,
-			WorkScope:        s.WorkScope,
-			SkipReason:       s.SkipReason,
+			ID:                s.ID,
+			Name:              string(s.StepName),
+			Status:            string(s.Status),
+			FixSummaries:      s.FixSummaries,
+			StartedAt:         s.StartedAt,
+			RoundStartedAt:    s.RoundStartedAt,
+			LastActivityAt:    s.LastActivityAt,
+			AgentPID:          s.AgentPID,
+			RoundCount:        s.RoundCount,
+			FixRoundCount:     s.FixRoundCount,
+			AutoFixRoundCount: s.AutoFixRoundCount,
+			AutoFixLimit:      s.AutoFixLimit,
+			PendingFixSource:  s.PendingFixSource,
+			WorkScope:         s.WorkScope,
+			SkipReason:        s.SkipReason,
 		}
 		if s.LastActivity != nil {
 			sv.LastActivity = *s.LastActivity
@@ -186,12 +204,18 @@ func runViewFromIPC(r *ipc.RunInfo) runView {
 func runViewFromDB(r *db.Run, steps []*db.StepResult, database *db.DB) runView {
 	rv := runView{
 		PiProfile:          r.PiProfile,
+		ReviewerProfile:    r.ReviewerProfile,
 		VerificationPlan:   r.VerificationPlan,
 		ID:                 r.ID,
 		Branch:             r.Branch,
 		Status:             string(r.Status),
 		HeadSHA:            r.HeadSHA,
 		AwaitingAgentSince: r.AwaitingAgentSince,
+	}
+	if payload, err := quotarouting.ParseRecord(r.QuotaRouting); err != nil {
+		slog.Warn("run carries an unreadable quota routing record", "run", r.ID, "error", err)
+	} else if payload != nil {
+		rv.QuotaRouting = payload
 	}
 	if r.PRURL != nil {
 		rv.PRURL = *r.PRURL
@@ -412,15 +436,18 @@ func (s stepView) agentPIDString() string {
 
 func (s stepView) roundSummary() string {
 	if s.Status == string(types.StepStatusFixing) {
-		attempt := s.FixRoundCount
-		if s.PendingFixSource != "" {
-			attempt++
-		}
 		if s.PendingFixSource == db.RoundSelectionSourceAutoFix {
+			// The executor's budget counts only auto-fix selections, the pending one
+			// included: an operator-started fix also carries an auto_fix trigger.
+			attempt := s.AutoFixRoundCount
 			if s.AutoFixLimit > 0 {
 				return fmt.Sprintf("auto-fix %d/%d", attempt, s.AutoFixLimit)
 			}
 			return fmt.Sprintf("auto-fix %d", attempt)
+		}
+		attempt := s.FixRoundCount
+		if s.PendingFixSource != "" {
+			attempt++
 		}
 		if attempt > 0 {
 			return fmt.Sprintf("fix %d", attempt)
@@ -489,6 +516,17 @@ func runObjectFieldWithKey(key string, rv runView) toon.Field {
 	if rv.TestOverrideReason != "" {
 		fields = append(fields, toon.Field{Key: "test_override_reason", Value: rv.TestOverrideReason})
 	}
+	if r := rv.RetryOf; r != nil {
+		fields = append(fields, toon.Field{Key: "retry_of", Value: toon.NewObject(
+			toon.Field{Key: "run", Value: r.RunID},
+			toon.Field{Key: "step", Value: string(r.Step)},
+			toon.Field{Key: "failed_round", Value: r.Round},
+			toon.Field{Key: "checkpoint_head", Value: shortSHA(r.CheckpointHeadSHA)},
+		)})
+	}
+	if rv.RetriedBy != "" {
+		fields = append(fields, toon.Field{Key: "retried_by", Value: rv.RetriedBy})
+	}
 	if p := rv.VerificationPlan; p != nil {
 		fields = append(fields, toon.Field{Key: "verification_plan", Value: toon.NewObject(
 			toon.Field{Key: "path", Value: p.Path},
@@ -503,6 +541,17 @@ func runObjectFieldWithKey(key string, rv runView) toon.Field {
 		fields = append(fields, toon.Field{Key: "pi_profile", Value: toon.NewObject(
 			toon.Field{Key: "model", Value: rv.PiProfile.Model},
 			toon.Field{Key: "effort", Value: string(rv.PiProfile.Effort)},
+		)})
+	}
+	if rv.QuotaRouting != nil {
+		// The primary's quota selection remains independent of the reviewer.
+		fields = append(fields, quotaRoutingField(rv.QuotaRouting))
+	}
+	if rv.ReviewerProfile != nil {
+		fields = append(fields, toon.Field{Key: "reviewer_profile", Value: toon.NewObject(
+			toon.Field{Key: "agent", Value: string(rv.ReviewerProfile.Agent)},
+			toon.Field{Key: "model", Value: rv.ReviewerProfile.Model},
+			toon.Field{Key: "effort", Value: string(rv.ReviewerProfile.Effort)},
 		)})
 	}
 	if rv.PRURL != "" {
@@ -531,6 +580,80 @@ func runObjectFieldWithKey(key string, rv runView) toon.Field {
 	return toon.Field{Key: key, Value: toon.NewObject(fields...)}
 }
 
+// quotaRoutingField renders the run's quota-aware ordering outcome: the
+// choice, why the order is what it is, the per-candidate evidence table, and
+// any mid-run switches. Everything here is local-only data the daemon already
+// holds; nothing in the record names a prompt, output, or credential.
+func quotaRoutingField(record *quotarouting.Record) toon.Field {
+	fields := []toon.Field{
+		{Key: "enabled", Value: record.Enabled},
+		{Key: "choice", Value: record.Choice},
+		{Key: "reason", Value: record.Reason},
+	}
+	if len(record.Order) > 0 {
+		fields = append(fields, toon.Field{Key: "order", Value: strings.Join(record.Order, ", ")})
+	}
+	candidates := make([]quotaCandidateRow, 0, len(record.Candidates))
+	for _, c := range record.Candidates {
+		row := quotaCandidateRow{
+			Agent:    string(c.Agent),
+			Provider: c.Provider,
+			Account:  c.Account,
+			Scope:    c.Scope,
+			Runway:   c.Runway,
+			Status:   quotaCandidateStatus(c),
+			Reason:   c.Reason,
+		}
+		if c.Remaining != nil {
+			row.Remaining = fmt.Sprintf("%.0f%%", *c.Remaining)
+		}
+		if c.SpendPriority != nil {
+			row.SpendPriority = fmt.Sprintf("%.2f", *c.SpendPriority)
+		}
+		candidates = append(candidates, row)
+	}
+	if len(candidates) > 0 {
+		fields = append(fields, toon.Field{Key: "candidates", Value: candidates})
+	}
+	if len(record.Switches) > 0 {
+		switches := make([]quotaSwitchRow, 0, len(record.Switches))
+		for _, s := range record.Switches {
+			switches = append(switches, quotaSwitchRow{From: s.From, To: s.To, Reason: s.Reason})
+		}
+		fields = append(fields, toon.Field{Key: "switches", Value: switches})
+	}
+	return toon.Field{Key: "quota_routing", Value: toon.NewObject(fields...)}
+}
+
+func quotaCandidateStatus(c quotarouting.Evidence) string {
+	switch {
+	case !c.Eligible:
+		return "ineligible"
+	case c.Rankable:
+		return "ranked"
+	default:
+		return "unranked"
+	}
+}
+
+type quotaCandidateRow struct {
+	Agent         string `toon:"agent"`
+	Provider      string `toon:"provider"`
+	Account       string `toon:"account"`
+	Scope         string `toon:"scope"`
+	Remaining     string `toon:"remaining"`
+	SpendPriority string `toon:"spend_priority"`
+	Runway        string `toon:"runway"`
+	Status        string `toon:"status"`
+	Reason        string `toon:"reason"`
+}
+
+type quotaSwitchRow struct {
+	From   string `toon:"from"`
+	To     string `toon:"to"`
+	Reason string `toon:"reason"`
+}
+
 func (rv runView) automaticSkips() []automaticSkipRow {
 	var rows []automaticSkipRow
 	for _, s := range rv.Steps {
@@ -552,9 +675,19 @@ func gateFields(gate stepView) []toon.Field {
 // --run carrying runID, so a caller that selected the run by id keeps naming it.
 func gateFieldsForRun(gate stepView, runID string) []toon.Field {
 	respond := "no-mistakes axi respond" + runFlag(runID)
+	coverageHelp := "Run `" + respond + " --action complete-coverage` to review only the remaining paths using stored coverage for this source"
 	help := []string{
 		"Run `" + respond + " --action approve` to accept this step and continue",
 		"Run `" + respond + " --action fix --findings <ids> [--ignore <ids>]` to have the pipeline fix the selected findings (do not edit files yourself); list every finding below in `--findings` or `--ignore`, unless an earlier round of this step already decided it, and a finding that round chose to fix cannot be declined by a later response",
+	}
+	if pipeline.HasReviewFixRoundLimit(gate.FindingsJSON) {
+		help = []string{
+			"The total Review fix-round budget is exhausted; further fix requests are refused and automatic resolvers leave this gate parked. Remaining findings are unchanged.",
+			"Inspect the remaining findings, then explicitly run `" + respond + " --action approve` to accept them, or abort the run. A new run gets a new budget; changing config does not extend this run.",
+		}
+	}
+	if pipeline.CanContinueReviewCoverage(types.StepName(gate.Name), gate.FindingsJSON) {
+		help = append([]string{coverageHelp}, help...)
 	}
 	// A review parked in waiting-on-answers is not asking for a verdict: its
 	// reviewer asked questions and cannot finish without them. Approving or
@@ -574,10 +707,11 @@ func gateFieldsForRun(gate stepView, runID string) []toon.Field {
 		}, help...)
 	}
 	if pipeline.HasProtectedPathRefusal(gate.FindingsJSON) {
-		help = []string{
-			"Protected-path refusals require an explicit operator response; Approve is rejected.",
-			"Have the operator inspect and resolve the reported protected-path edit through the repository's authorized workflow, then run `" + respond + " --action fix` to retry the refused step, including its commit and publication.",
+		next := "Have the operator inspect and resolve the reported protected-path edit through the repository's authorized workflow, then run `" + respond + " --action fix` to retry the refused step, including its commit and publication."
+		if pipeline.HasReviewFixRoundLimit(gate.FindingsJSON) {
+			next = "The total Review fix-round budget is exhausted, so a fix request is refused and cannot retry the refused step. Skip this step or run `no-mistakes axi abort" + runFlag(runID) + "` to stop the run. A new run gets a new budget; changing config does not extend this run."
 		}
+		help = []string{"Protected-path refusals require an explicit operator response; Approve is rejected.", next}
 	}
 	skip := "Run `" + respond + " --action skip` to skip this step"
 	if pipeline.HasUnvalidatedWorkRefusal(gate.FindingsJSON) {

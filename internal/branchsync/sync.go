@@ -15,6 +15,7 @@ import (
 	"github.com/kunchenguid/no-mistakes/internal/config"
 	"github.com/kunchenguid/no-mistakes/internal/custody"
 	"github.com/kunchenguid/no-mistakes/internal/db"
+	"github.com/kunchenguid/no-mistakes/internal/gate"
 	"github.com/kunchenguid/no-mistakes/internal/gatecontext"
 	"github.com/kunchenguid/no-mistakes/internal/git"
 	"github.com/kunchenguid/no-mistakes/internal/paths"
@@ -293,13 +294,19 @@ func (s *Service) Refresh(ctx context.Context) State {
 	freshRepo, repoErr := s.DB.GetRepo(s.Repo.ID)
 	if runErr != nil || repoErr != nil || freshRun == nil || freshRepo == nil || freshRun.PushActive ||
 		value(freshRun.PushGeneration) != state.Pipeline.PushGeneration || ptr(freshRun.LastPushedSHA) != state.Pipeline.PushedHead ||
-		ptr(freshRun.PushTargetFingerprint) != TargetFingerprint(freshRepo.PushURL()) || ptr(freshRun.PushTargetKind) != targetKind(freshRepo) || ptr(freshRun.PushRef) != state.Target.Ref {
+		ptr(freshRun.PushTargetFingerprint) != TargetFingerprint(runPushURL(freshRepo, freshRun)) || ptr(freshRun.PushTargetKind) != targetKind(freshRepo) || ptr(freshRun.PushRef) != state.Target.Ref {
 		if state.PRState == "merged" || state.PRState == "closed" {
 			return state
 		}
 		return blockedPlan(state, StateTargetChanged, "blocked_binding_changed", "the push binding or configured target changed before refresh; no files or refs were changed")
 	}
 	pushURL := freshRepo.PushURL()
+	if freshRun.Integration != nil {
+		pushURL = s.resolvedPushURL(ctx, freshRepo, freshRun)
+		if pushURL == "" {
+			return blockedPlan(state, StateTargetChanged, "blocked_binding_changed", "the selected push target could not be verified before refresh; no files or refs were changed")
+		}
+	}
 
 	// Each remote operation below gets its own bounded deadline derived from
 	// ctx, rather than sharing one context across both calls: a slow-but-
@@ -449,7 +456,7 @@ func (s *Service) Apply(ctx context.Context) State {
 	freshRepo, repoErr := s.DB.GetRepo(s.Repo.ID)
 	if err != nil || repoErr != nil || freshRepo == nil || freshRun == nil || freshRun.PushActive || ptr(freshRun.LastPushedSHA) != plan.Pipeline.PushedHead ||
 		value(freshRun.PushGeneration) != plan.Pipeline.PushGeneration || ptr(freshRun.PushRef) != plan.Target.Ref ||
-		ptr(freshRun.PushTargetFingerprint) != TargetFingerprint(freshRepo.PushURL()) || ptr(freshRun.PushTargetKind) != targetKind(freshRepo) {
+		ptr(freshRun.PushTargetFingerprint) != TargetFingerprint(runPushURL(freshRepo, freshRun)) || ptr(freshRun.PushTargetKind) != targetKind(freshRepo) {
 		return blockedPlan(plan, "pipeline_owned", "blocked_generation_changed", "the pipeline push binding changed before synchronization; no files or refs were changed")
 	}
 
@@ -461,16 +468,23 @@ func (s *Service) Apply(ctx context.Context) State {
 		return recheck
 	}
 
+	pushURL := s.Repo.PushURL()
+	if freshRun.Integration != nil {
+		pushURL = s.resolvedPushURL(ctx, freshRepo, freshRun)
+		if pushURL == "" {
+			return blockedPlan(plan, StateTargetChanged, "blocked_binding_changed", "the selected push target could not be verified before synchronization; no files or refs were changed")
+		}
+	}
 	checkCtx, cancel := context.WithTimeout(ctx, s.remoteTimeout())
 	defer cancel()
-	live, err := s.runLsRemote(checkCtx, s.workDir(), s.Repo.PushURL(), plan.Target.Ref)
+	live, err := s.runLsRemote(checkCtx, s.workDir(), pushURL, plan.Target.Ref)
 	if err != nil || live != plan.Pipeline.PushedHead {
 		return blockedPlan(plan, StateRemoteRewritten, "blocked_remote_changed_before_apply", "the live remote changed before synchronization; no files or refs were changed")
 	}
 	finalPrecondition, finalRun, finalOK := s.inspect(ctx)
 	finalRepo, finalRepoErr := s.DB.GetRepo(s.Repo.ID)
 	if !finalOK || finalRun == nil || finalRepoErr != nil || finalRepo == nil || finalRun.PushActive ||
-		value(finalRun.PushGeneration) != plan.Pipeline.PushGeneration || ptr(finalRun.PushTargetFingerprint) != TargetFingerprint(finalRepo.PushURL()) || ptr(finalRun.PushTargetKind) != targetKind(finalRepo) ||
+		value(finalRun.PushGeneration) != plan.Pipeline.PushGeneration || ptr(finalRun.PushTargetFingerprint) != TargetFingerprint(runPushURL(finalRepo, finalRun)) || ptr(finalRun.PushTargetKind) != targetKind(finalRepo) ||
 		finalPrecondition.Local.Branch != plan.Local.Branch || finalPrecondition.Local.Head != plan.Local.Head || !finalPrecondition.Local.Clean {
 		return blockedPlan(finalPrecondition, StateAmbiguousContext, "blocked_assumptions_changed", "the push binding, branch, HEAD, or worktree changed immediately before synchronization; no files or refs were changed")
 	}
@@ -606,6 +620,10 @@ func (s *Service) BindRecoveryArchive(ctx context.Context, archiveRef string) St
 //	P contains                                          gate reset to it (CAS)
 //	all local
 //	work
+//	diverged,  clean     anchor P; return custody at    custody at local head;
+//	local      (P is anchored, nothing moves)   the local head;
+//	carries                                     gate reset to it (CAS)
+//	all P work
 //	diverged   any       refuse (anchor named, manual   custody at local head;
 //	                     reconcile / guarded rerun)     gate reset to it (CAS)
 //	P missing  any       refuse                         custody at local head;
@@ -619,8 +637,21 @@ func (s *Service) BindRecoveryArchive(ctx context.Context, archiveRef string) St
 // already carries every local change. That proof is deliberately narrow, and
 // everything it cannot decide - including a rebase whose fix rounds also
 // rewrote the operator's lines - falls through to the plain diverged refusal.
+// Status delegates the keep-local offer to pinnedKeepLocalOffer, including
+// its narrower unpinned-head case. Inspection never creates the pin; explicit
+// recovery must preserve the commits before returning custody. The branch stays
+// put. An unverified terminal head is not offered that keep-local command.
 // No-data-loss outranks convenience here: when nothing can distinguish a
 // deliberate pipeline fix from a dropped change, the operator decides.
+//
+// The "local carries all P work" row is the same proof with the roles swapped
+// (localCarriesPreservedWork): a repair committed only in the worktree can
+// already hold everything the preserved head changed. Nothing moves, so the
+// preserved commits are not what the branch ends at, but they stay anchored and
+// their net change is proven present. It applies after P is anchored in the
+// worktree, so the relationship is decided where both objects exist. Inspection
+// reaches the same verdict without importing anything
+// (crossRepositoryRelationProven) when neither repository holds both heads.
 //
 // Fail-safe rules, in the same spirit as Refresh/Apply:
 //   - An active run always refuses: only terminal runs are recoverable.
@@ -712,30 +743,31 @@ func (s *Service) Recover(ctx context.Context, keepLocal bool) State {
 		}
 	}
 	if run.TerminalHeadVerifiedAt == nil {
-		branch := state.Local.Branch
-		if strings.TrimSpace(s.GateDir) == "" {
-			return blockedPlan(state, StatePipelineOwned, "blocked_recover_unverified_head", "the terminal run has no verified head and no gate is available to prove preserved custody; no files or refs were changed")
-		}
-		gateHead, err := git.Run(ctx, s.GateDir, "rev-parse", "refs/heads/"+branch+"^{commit}")
-		if err != nil {
-			return blockedPlan(state, StatePipelineOwned, "blocked_recover_unverified_head", "the terminal run has no verified head and the preserved gate head could not be read; no files or refs were changed")
+		gateHead, proof, refusal := s.proveUnverifiedHead(ctx, state, run)
+		if proof == unverifiedHeadUnproven {
+			return refusal
 		}
 		verifiedHead := gateHead
-		switch {
-		case gateHead == run.HeadSHA:
+		switch proof {
+		case unverifiedHeadIsGateHead:
 			if err := s.DB.UpdateRunStatusWithVerifiedHead(run.ID, run.Status, gateHead); err != nil {
 				return blockedPlan(state, StatePipelineOwned, "blocked_recover_unverified_head", "the verified gate head could not be preserved; no files or refs were changed")
 			}
-		case isAncestor(ctx, s.GateDir, run.HeadSHA, gateHead):
+		case unverifiedHeadBelowGateHead:
 			if err := s.DB.UpdateRunStatusWithVerifiedHead(run.ID, run.Status, gateHead); err != nil {
 				return blockedPlan(state, StatePipelineOwned, "blocked_recover_unverified_head", "the verified gate head could not be recorded; the preserved recovery ref remains available and custody was not returned")
 			}
-		case recordedHeadExtendsLiveGateBranch(ctx, s.GateDir, state, run, gateHead):
+		case unverifiedHeadExtendsGateBranch:
 			if blocked, ok := s.verifyRecordedHeadExtendingGateBranch(ctx, state, run, gateHead); !ok {
 				return blocked
 			}
 			verifiedHead = run.HeadSHA
-		default:
+		case unverifiedHeadUnmovedSubmission:
+			if blocked, ok := s.verifyUnmovedSubmittedHead(ctx, state, run, gateHead); !ok {
+				return blocked
+			}
+			verifiedHead = run.HeadSHA
+		case unverifiedHeadEqualTreeRewrite:
 			if blocked, ok := s.verifyEqualTreeRewriteOfRecordedHead(ctx, state, run, gateHead); !ok {
 				return blocked
 			}
@@ -879,6 +911,12 @@ func (s *Service) Recover(ctx context.Context, keepLocal bool) State {
 		if keepLocal {
 			return s.recoverKeepLocalAtCurrentHead(ctx, run, state, []string{run.ID}, []string{run.HeadSHA})
 		}
+		if state.Local.Clean && localCarriesPreservedWork(ctx, wd, local, preserved) {
+			// The preserved head is anchored in the worktree and every net change
+			// it made is already in the local head, so returning custody at the
+			// local head discards nothing. The worktree and branch do not move.
+			return s.finishRecover(ctx, run, false)
+		}
 		if trustedEqualTreeRewrite || preservedContainsLocalWork(ctx, wd, local, preserved) {
 			if !state.Local.Clean {
 				state.Relation = RelationDiverged
@@ -926,11 +964,14 @@ func (s *Service) Recover(ctx context.Context, keepLocal bool) State {
 // deliberately outside this proof; the operator checks the exact head out
 // first, which is what the issue's reporter had already done.
 func recordedHeadExtendsLiveGateBranch(ctx context.Context, gateDir string, state State, run *db.Run, gateHead string) bool {
+	return state.Local.Clean && state.Local.Head == strings.TrimSpace(run.HeadSHA) && recordedHeadChainsFromGateBranch(ctx, gateDir, run, gateHead)
+}
+
+// recordedHeadChainsFromGateBranch is every premise of
+// recordedHeadExtendsLiveGateBranch except where the operator's branch sits.
+func recordedHeadChainsFromGateBranch(ctx context.Context, gateDir string, run *db.Run, gateHead string) bool {
 	recorded := strings.TrimSpace(run.HeadSHA)
 	if recorded == "" || gateHead == "" || gateHead == recorded {
-		return false
-	}
-	if !state.Local.Clean || state.Local.Head != recorded {
 		return false
 	}
 	if run.ReviewApprovedHeadSHA == nil || run.SubmittedHeadSHA == nil {
@@ -949,6 +990,34 @@ func recordedHeadExtendsLiveGateBranch(ctx context.Context, gateDir string, stat
 		isAncestor(ctx, gateDir, reviewed, recorded)
 }
 
+// runHoldsNoPipelineWork reports whether a run never moved off the head the
+// operator submitted, recorded no step, never pushed and never recorded review
+// authority (for example it failed before any step ran), so no pipeline commit
+// exists that recovery could lose. An unreadable step list is not evidence.
+func (s *Service) runHoldsNoPipelineWork(run *db.Run) bool {
+	if run.ReviewApprovedHeadSHA != nil || run.SubmittedHeadSHA == nil || strings.TrimSpace(run.HeadSHA) == "" ||
+		*run.SubmittedHeadSHA != run.HeadSHA || run.LastPushedSHA != nil || run.LastPushedAt != nil ||
+		(run.PushGeneration != nil && *run.PushGeneration != 0) {
+		return false
+	}
+	steps, err := s.DB.GetStepsByRun(run.ID)
+	return err == nil && len(steps) == 0
+}
+
+// verifyUnmovedSubmittedHead anchors and verifies the recorded head of a run
+// that holds no pipeline work, whatever the live gate branch has since become.
+// The caller has already proven the operator's branch carries that head.
+func (s *Service) verifyUnmovedSubmittedHead(ctx context.Context, state State, run *db.Run, gateHead string) (State, bool) {
+	if blocked, ok := s.anchorUnverifiedTerminalHead(ctx, state, run, gateHead, run.HeadSHA, state.Local.Head); !ok {
+		return blocked, false
+	}
+	updated, err := s.DB.VerifyTerminalRunUnmovedSubmittedHead(run.ID, run.Status, run.HeadSHA)
+	if err != nil || !updated {
+		return blockedPlan(state, StatePipelineOwned, "blocked_recover_assumptions_changed", "the terminal run changed while its submitted head was being verified; the preserved recovery ref remains available and custody was not returned"), false
+	}
+	return State{}, true
+}
+
 // verifyEqualTreeRewriteOfRecordedHead verifies the first accepted shape of an
 // unverified terminal head: the live gate branch is a non-descendant rewrite
 // of the exact reviewed result with an identical final tree, and that reviewed
@@ -957,13 +1026,6 @@ func recordedHeadExtendsLiveGateBranch(ctx context.Context, gateDir string, stat
 // because its content has already been proven identical to the reviewed
 // result. It returns the refusal to report when any premise fails.
 func (s *Service) verifyEqualTreeRewriteOfRecordedHead(ctx context.Context, state State, run *db.Run, gateHead string) (State, bool) {
-	recordedTree, recordedTreeErr := git.Run(ctx, s.GateDir, "rev-parse", run.HeadSHA+"^{tree}")
-	gateTree, gateTreeErr := git.Run(ctx, s.GateDir, "rev-parse", gateHead+"^{tree}")
-	recordedPreservesLocal := isAncestor(ctx, s.GateDir, state.Local.Head, run.HeadSHA) || preservedContainsLocalWork(ctx, s.GateDir, state.Local.Head, run.HeadSHA)
-	if recordedTreeErr != nil || gateTreeErr != nil || recordedTree != gateTree || !state.Local.Clean ||
-		run.ReviewApprovedHeadSHA == nil || *run.ReviewApprovedHeadSHA != run.HeadSHA || !recordedPreservesLocal {
-		return blockedPlan(state, StatePipelineOwned, "blocked_recover_unverified_head", "the terminal run has no verified head and the gate head does not descend from the recorded reviewed head with identical final content; no files or refs were changed"), false
-	}
 	if blocked, ok := s.anchorUnverifiedTerminalHead(ctx, state, run, gateHead, gateHead, state.Local.Head); !ok {
 		return blocked, false
 	}
@@ -972,6 +1034,80 @@ func (s *Service) verifyEqualTreeRewriteOfRecordedHead(ctx context.Context, stat
 		return blockedPlan(state, StatePipelineOwned, "blocked_recover_assumptions_changed", "the terminal run or its recorded review authority changed while the live gate head was being verified; the preserved recovery ref remains available and custody was not returned"), false
 	}
 	return State{}, true
+}
+
+// gateHeadIsEqualTreeRewriteOfRecordedHead is the premise of
+// verifyEqualTreeRewriteOfRecordedHead.
+func gateHeadIsEqualTreeRewriteOfRecordedHead(ctx context.Context, gateDir string, state State, run *db.Run, gateHead string) bool {
+	recordedTree, recordedTreeErr := git.Run(ctx, gateDir, "rev-parse", run.HeadSHA+"^{tree}")
+	gateTree, gateTreeErr := git.Run(ctx, gateDir, "rev-parse", gateHead+"^{tree}")
+	recordedPreservesLocal := isAncestor(ctx, gateDir, state.Local.Head, run.HeadSHA) || preservedContainsLocalWork(ctx, gateDir, state.Local.Head, run.HeadSHA)
+	return recordedTreeErr == nil && gateTreeErr == nil && recordedTree == gateTree && state.Local.Clean &&
+		run.ReviewApprovedHeadSHA != nil && *run.ReviewApprovedHeadSHA == run.HeadSHA && recordedPreservesLocal
+}
+
+// unverifiedHeadProof names the proof that can verify a terminal head that was
+// never verified.
+type unverifiedHeadProof int
+
+const (
+	unverifiedHeadUnproven unverifiedHeadProof = iota
+	unverifiedHeadIsGateHead
+	unverifiedHeadBelowGateHead
+	unverifiedHeadExtendsGateBranch
+	unverifiedHeadUnmovedSubmission
+	unverifiedHeadEqualTreeRewrite
+)
+
+// proveUnverifiedHead is the one owner of which proof Recover will use for a
+// terminal head that was never verified. Inspection reads the same answer, so
+// it never advertises a recovery that Recover then refuses (issue #1848). It
+// reads only; the chosen proof still anchors and stamps under its own guards.
+// An unproven head comes back with the refusal both of them report.
+func (s *Service) proveUnverifiedHead(ctx context.Context, state State, run *db.Run) (string, unverifiedHeadProof, State) {
+	if strings.TrimSpace(s.GateDir) == "" {
+		return "", unverifiedHeadUnproven, blockedPlan(state, StatePipelineOwned, "blocked_recover_unverified_head", "the terminal run has no verified head and no gate is available to prove preserved custody; no files or refs were changed")
+	}
+	gateHead, err := git.Run(ctx, s.GateDir, "rev-parse", "refs/heads/"+state.Local.Branch+"^{commit}")
+	if err != nil {
+		return "", unverifiedHeadUnproven, blockedPlan(state, StatePipelineOwned, "blocked_recover_unverified_head", "the terminal run has no verified head and the preserved gate head could not be read; no files or refs were changed")
+	}
+	switch {
+	case gateHead == run.HeadSHA:
+		return gateHead, unverifiedHeadIsGateHead, State{}
+	case isAncestor(ctx, s.GateDir, run.HeadSHA, gateHead):
+		return gateHead, unverifiedHeadBelowGateHead, State{}
+	case recordedHeadExtendsLiveGateBranch(ctx, s.GateDir, state, run, gateHead):
+		return gateHead, unverifiedHeadExtendsGateBranch, State{}
+	case s.runHoldsNoPipelineWork(run) && state.Local.Clean && objectExists(ctx, s.GateDir, run.HeadSHA) &&
+		(run.HeadSHA == state.Local.Head || isAncestor(ctx, s.workDir(), run.HeadSHA, state.Local.Head)):
+		return gateHead, unverifiedHeadUnmovedSubmission, State{}
+	case gateHeadIsEqualTreeRewriteOfRecordedHead(ctx, s.GateDir, state, run, gateHead):
+		return gateHead, unverifiedHeadEqualTreeRewrite, State{}
+	}
+	return gateHead, unverifiedHeadUnproven, s.unverifiedHeadRefusal(ctx, state, run, gateHead)
+}
+
+// unverifiedHeadRefusal explains why no proof verifies the recorded head yet.
+// When the only proof that could hold needs this clean branch exactly at the
+// recorded head, the operator's own fast-forward from the gate is the next
+// action; when getting there is not a fast-forward, recovery from this head is
+// unsupported and offers no way there, since the branch may hold local commits
+// a non-fast-forward move would drop. Nothing here moves a branch onto an unverified head:
+// `git fetch` refuses a head the gate cannot supply and `git merge --ff-only`
+// refuses anything but an exact fast-forward of a clean branch.
+func (s *Service) unverifiedHeadRefusal(ctx context.Context, state State, run *db.Run, gateHead string) State {
+	recorded := run.HeadSHA
+	if !state.Local.Clean || state.Local.Head == recorded || !recordedHeadChainsFromGateBranch(ctx, s.GateDir, run, gateHead) {
+		return blockedPlan(state, StatePipelineOwned, "blocked_recover_unverified_head", "the terminal run has no verified head and the gate head does not descend from the recorded reviewed head with identical final content; no files or refs were changed")
+	}
+	if !isAncestor(ctx, s.GateDir, state.Local.Head, recorded) {
+		return blockedPlan(state, StatePipelineOwned, "blocked_recover_unverified_head", fmt.Sprintf("the terminal run has no verified head, and moving this clean branch from local head %s to recorded head %s is not a fast-forward, so recovery from this head is unsupported (reviewed head %s, gate head %s); no files or refs were changed", state.Local.Head, recorded, *run.ReviewApprovedHeadSHA, gateHead))
+	}
+	command := fmt.Sprintf("git fetch %s %s && git merge --ff-only %s", gate.RemoteName, recorded, recorded)
+	blocked := blockedPlan(state, StatePipelineOwned, "blocked_recover_unverified_head", fmt.Sprintf("the terminal run has no verified head; recovery can verify recorded head %s only with this clean branch exactly at it; fast-forward the branch to it from the local gate with `%s`, then run `no-mistakes axi sync --recover`; no files or refs were changed", recorded, command))
+	blocked.NextAction = &NextAction{Code: "fast_forward_to_recorded_head", Command: command}
+	return blocked
 }
 
 // verifyRecordedHeadExtendingGateBranch records the proof from
@@ -1087,7 +1223,9 @@ func (s *Service) recoverKeepLocal(ctx context.Context, run *db.Run, state State
 			if err != nil {
 				return blockedPlan(state, StatePipelineOwned, "blocked_recover_assumptions_changed", "the invoking worktree path could not be resolved; no files or refs were changed")
 			}
-			if _, err := git.Run(ctx, s.GateDir, "fetch", "--no-tags", "--no-write-fetch-head", source, "+refs/heads/"+state.Local.Branch+":"+stagingRef); err != nil {
+			// This source is the invoking worktree, so its partial clone may
+			// fetch promised objects while upload-pack stages the kept head.
+			if _, err := git.RunWithEnv(ctx, s.GateDir, []string{"GIT_NO_LAZY_FETCH=0"}, "fetch", "--no-tags", "--no-write-fetch-head", source, "+refs/heads/"+state.Local.Branch+":"+stagingRef); err != nil {
 				return blockedPlan(state, StatePipelineOwned, "blocked_recover_assumptions_changed", "the kept local head could not be staged into the gate; no files or refs were changed")
 			}
 			staged, err := git.Run(ctx, s.GateDir, "rev-parse", stagingRef+"^{commit}")
@@ -1198,7 +1336,8 @@ func (s *Service) recoverKeepLocalFromArchive(ctx context.Context, run *db.Run, 
 			return blockedPlan(state, StatePipelineOwned, "blocked_recover_assumptions_changed", "the invoking worktree path could not be resolved; no files or refs were changed")
 		}
 		stagingRef := "refs/no-mistakes/custody-return/" + run.ID
-		if _, err := git.Run(ctx, s.GateDir, "fetch", "--no-tags", "--no-write-fetch-head", source, "+refs/heads/"+state.Local.Branch+":"+stagingRef); err != nil {
+		// The invoking partial clone may fetch promised objects while staging.
+		if _, err := git.RunWithEnv(ctx, s.GateDir, []string{"GIT_NO_LAZY_FETCH=0"}, "fetch", "--no-tags", "--no-write-fetch-head", source, "+refs/heads/"+state.Local.Branch+":"+stagingRef); err != nil {
 			return blockedPlan(state, StatePipelineOwned, "blocked_recover_assumptions_changed", "the kept local head could not be staged into the gate; no files or refs were changed")
 		}
 		staged, err := git.Run(ctx, s.GateDir, "rev-parse", stagingRef+"^{commit}")
@@ -1294,6 +1433,82 @@ func preservedContainsLocalWork(ctx context.Context, dir, local, preserved strin
 		return false
 	}
 	return mergeTreePreservesFinalHead(ctx, dir, base, local, preserved)
+}
+
+// localCarriesPreservedWork is the mirror of preservedContainsLocalWork: it
+// proves the local head already holds every change the preserved head made, so
+// returning custody at the local head loses no pipeline work. It is the same
+// executable three-way merge on the merge-base, with the roles swapped, and the
+// same narrow contract: every unreadable, unrelated, conflicting, or ambiguous
+// case returns false. The preserved commits stay anchored; only their content
+// is claimed to be represented.
+func localCarriesPreservedWork(ctx context.Context, dir, local, preserved string) bool {
+	if local == "" || preserved == "" || local == preserved {
+		return false
+	}
+	base, err := git.Run(ctx, dir, "merge-base", local, preserved)
+	if err != nil || base == "" {
+		return false
+	}
+	return mergeTreePreservesFinalHead(ctx, dir, base, preserved, local)
+}
+
+// crossRepositoryRelationProven answers, without writing to the worktree, the
+// gate, or any ref, whether explicit recovery of this pair can succeed: the
+// preserved head is already in the local head's history, or one of the two
+// content-containment proofs holds. Objects are read through a union of the
+// worktree's and the gate's object stores, and the merge proofs' scratch tree
+// objects land in a quarantine directory that is removed afterwards. A failure
+// to build the union is "not proven", never a guess.
+func (s *Service) crossRepositoryRelationProven(ctx context.Context, gateDir, local, preserved string) bool {
+	wd := s.workDir()
+	worktreeObjects, err := git.Run(ctx, wd, "rev-parse", "--path-format=absolute", "--git-path", "objects")
+	if err != nil || worktreeObjects == "" {
+		return false
+	}
+	gateObjects := filepath.Join(gateDir, "objects")
+	if info, err := os.Stat(gateObjects); err != nil || !info.IsDir() {
+		return false
+	}
+	quarantine, err := os.MkdirTemp("", "no-mistakes-union-objects-")
+	if err != nil {
+		return false
+	}
+	defer os.RemoveAll(quarantine)
+	env := []string{
+		"GIT_OBJECT_DIRECTORY=" + quarantine,
+		"GIT_ALTERNATE_OBJECT_DIRECTORIES=" + worktreeObjects + string(os.PathListSeparator) + gateObjects,
+	}
+	if _, err := git.RunWithEnv(ctx, wd, env, "cat-file", "-e", preserved+"^{commit}"); err != nil {
+		return false
+	}
+	if _, err := git.RunWithEnv(ctx, wd, env, "cat-file", "-e", local+"^{commit}"); err != nil {
+		return false
+	}
+	if _, err := git.RunWithEnv(ctx, wd, env, "merge-base", "--is-ancestor", preserved, local); err == nil {
+		return true
+	}
+	if _, err := git.RunWithEnv(ctx, wd, env, "merge-base", "--is-ancestor", local, preserved); err == nil {
+		return true
+	}
+	base, err := git.RunWithEnv(ctx, wd, env, "merge-base", local, preserved)
+	if err != nil || base == "" {
+		return false
+	}
+	return mergeTreeMatchesWithEnv(ctx, wd, env, base, local, preserved, preserved) ||
+		mergeTreeMatchesWithEnv(ctx, wd, env, base, preserved, local, local)
+}
+
+// mergeTreeMatchesWithEnv is mergeTreePreservesFinalHead evaluated under an
+// object-store overlay: merging ours into theirs on base must yield wantTip's
+// tree exactly.
+func mergeTreeMatchesWithEnv(ctx context.Context, dir string, env []string, base, ours, theirs, wantTip string) bool {
+	merged, err := git.RunWithEnv(ctx, dir, env, "merge-tree", "--write-tree", "--merge-base", base, theirs, ours)
+	if err != nil {
+		return false
+	}
+	want, err := git.RunWithEnv(ctx, dir, env, "rev-parse", wantTip+"^{tree}")
+	return err == nil && merged == want
 }
 
 func reviewedHeadProvesEquivalentTarget(ctx context.Context, dir, local, reviewed, target string) bool {
@@ -1479,9 +1694,16 @@ func (s *Service) recoverRemoteRewritten(ctx context.Context, run *db.Run, keepL
 	if repoErr != nil || repo == nil {
 		return blockedPlan(fresh, StateRemoteRewritten, "blocked_recover_assumptions_changed", "the repository record could not be re-read before rebinding; the push binding was not changed"), true
 	}
+	pushURL := repo.PushURL()
+	if run.Integration != nil {
+		pushURL = s.resolvedPushURL(ctx, repo, run)
+		if pushURL == "" {
+			return blockedPlan(fresh, StateTargetChanged, "blocked_binding_changed", "the selected push target could not be verified before rebinding; the push binding was not changed"), true
+		}
+	}
 	lsCtx, lsCancel := context.WithTimeout(ctx, s.remoteTimeout())
 	defer lsCancel()
-	again, err := s.runLsRemote(lsCtx, s.workDir(), repo.PushURL(), fresh.Target.Ref)
+	again, err := s.runLsRemote(lsCtx, s.workDir(), pushURL, fresh.Target.Ref)
 	if err != nil || again != live {
 		blocked := blockedPlan(fresh, StateRemoteRewritten, "blocked_recover_remote_changed", fmt.Sprintf("the live remote changed again before the push binding could be rebound; the push binding was not changed and the superseded pipeline head stays anchored at %s", anchorRef))
 		blocked.NextAction = &NextAction{Code: "retry", Command: "no-mistakes axi sync --check"}
@@ -1495,7 +1717,7 @@ func (s *Service) recoverRemoteRewritten(ctx context.Context, run *db.Run, keepL
 		Status: run.Status, ExpectedPushed: superseded, ExpectedGeneration: generation,
 		ExpectedHead: run.HeadSHA, PRState: run.PRState, CustodyReturned: run.CustodyReturnedAt != nil,
 		UpstreamURL: repo.UpstreamURL, ForkURL: repo.ForkURL, TargetKind: targetKind(repo),
-		TargetFingerprint: TargetFingerprint(repo.PushURL()), Ref: fresh.Target.Ref, Head: live,
+		TargetFingerprint: TargetFingerprint(runPushURL(repo, run)), Ref: fresh.Target.Ref, Head: live,
 	})
 	if err != nil || !rebound {
 		return blockedPlan(fresh, StateRemoteRewritten, "blocked_recover_assumptions_changed", fmt.Sprintf("the run or its push binding changed before it could be rebound; the push binding was not changed and the superseded pipeline head stays anchored at %s", anchorRef)), true
@@ -1689,8 +1911,8 @@ func (s *Service) AdoptPublished(ctx context.Context) State {
 	if err != nil || repo == nil {
 		return blockedPlan(state, StateCustodyReturned, "blocked_adopt_published_target_unavailable", "the configured push target is unavailable; no files or gate refs were changed")
 	}
-	pushTargetFingerprint := TargetFingerprint(repo.PushURL())
-	pushURL := s.resolvedPushURL(ctx, repo)
+	pushTargetFingerprint := TargetFingerprint(runPushURL(repo, run))
+	pushURL := s.resolvedPushURL(ctx, repo, run)
 	if strings.TrimSpace(pushURL) == "" {
 		return blockedPlan(state, StateCustodyReturned, "blocked_adopt_published_target_unavailable", "the configured push target is unavailable; no files or gate refs were changed")
 	}
@@ -1740,7 +1962,7 @@ func (s *Service) AdoptPublished(ctx context.Context) State {
 		return blockedPlan(state, StateCustodyReturned, "blocked_adopt_published_preserve_failed", "the recovered gate head could not be preserved before lane adoption; no files or gate refs were changed")
 	}
 	currentRepo, err := s.DB.GetRepo(s.Repo.ID)
-	if err != nil || currentRepo == nil || TargetFingerprint(currentRepo.PushURL()) != pushTargetFingerprint {
+	if err != nil || currentRepo == nil || TargetFingerprint(runPushURL(currentRepo, recheckRun)) != pushTargetFingerprint {
 		return blockedPlan(state, StateCustodyReturned, "blocked_adopt_published_target_changed", "the configured push target changed while the published head was being verified; no files or gate refs were changed")
 	}
 	if _, err := git.Run(ctx, s.GateDir, "update-ref", branchRef, state.Local.Head, gateHead); err != nil {
@@ -1753,8 +1975,8 @@ func (s *Service) AdoptPublished(ctx context.Context) State {
 }
 
 // resolvedPushURL answers with the same authoritative push target the rest of
-// this service verifies against: Repo.PushURL(), the configured fork or the
-// registered upstream. Adoption's whole safety argument is that the head it
+// this service verifies against: the configured fork or the run's integration
+// destination. Adoption's whole safety argument is that the head it
 // admits is already published on THAT target, so a worktree remote may stand in
 // for it only to recover a credential the redacted database copy cannot hold,
 // and only when credential-free TargetFingerprint identity proves that the
@@ -1762,8 +1984,17 @@ func (s *Service) AdoptPublished(ctx context.Context) State {
 // somewhere else therefore never decides the adoption; the registered target
 // does, and an unusable credential fails the live check closed rather than
 // verifying against a remote the pipeline does not publish to.
-func (s *Service) resolvedPushURL(ctx context.Context, repo *db.Repo) string {
-	target := repo.PushURL()
+func (s *Service) resolvedPushURL(ctx context.Context, repo *db.Repo, run *db.Run) string {
+	if strings.TrimSpace(repo.ForkURL) == "" && run != nil && run.Integration != nil {
+		// The pin is identity evidence, never a credential source. Only the
+		// same named remote may supply this run's current transport URL.
+		remote, err := run.Integration.RuntimeURL(ctx, s.workDir())
+		if err != nil {
+			return ""
+		}
+		return remote
+	}
+	target := runPushURL(repo, run)
 	if strings.TrimSpace(target) == "" {
 		return ""
 	}
@@ -1875,8 +2106,8 @@ func (s *Service) inspect(ctx context.Context) (State, *db.Run, bool) {
 		PushedHead: ptr(run.LastPushedSHA), PushedAt: value(run.LastPushedAt), PushGeneration: value(run.PushGeneration),
 	}
 	state.PRState = normalizePRState(run.PRState)
-	state.Target = TargetState{Kind: ptr(run.PushTargetKind), URL: displayTarget(s.Repo.PushURL()), Ref: ptr(run.PushRef)}
-	state.Target.Remote = s.remoteName(ctx)
+	state.Target = TargetState{Kind: ptr(run.PushTargetKind), URL: displayTarget(runPushURL(s.Repo, run)), Ref: ptr(run.PushRef)}
+	state.Target.Remote = s.remoteName(ctx, run)
 	state.Remote = RemoteState{ObservedHead: ptr(run.LastPushedSHA), Freshness: "pipeline_push", ObservedAt: value(run.LastPushedAt)}
 
 	if run.PushActive || pushStepRunning(s.DB, run.ID) {
@@ -1940,7 +2171,7 @@ func (s *Service) inspect(ctx context.Context) (State, *db.Run, bool) {
 		state.Safety = "blocked_closed"
 		return state, run, true
 	}
-	if ptr(run.PushRef) != "refs/heads/"+branch || ptr(run.PushTargetFingerprint) != TargetFingerprint(s.Repo.PushURL()) || ptr(run.PushTargetKind) != targetKind(s.Repo) {
+	if ptr(run.PushRef) != "refs/heads/"+branch || ptr(run.PushTargetFingerprint) != TargetFingerprint(runPushURL(s.Repo, run)) || ptr(run.PushTargetKind) != targetKind(s.Repo) {
 		state.State = StateTargetChanged
 		state.Safety = "blocked_target_changed"
 		state.Error = "the configured push target or branch ref changed after the pipeline push"
@@ -2077,18 +2308,21 @@ func mergeTreePreservesFinalHead(ctx context.Context, dir, _, local, pushed stri
 	return mergedTree == pushedTree
 }
 
-func (s *Service) remoteName(ctx context.Context) string {
+func (s *Service) remoteName(ctx context.Context, run *db.Run) string {
 	out, err := git.Run(ctx, s.workDir(), "remote")
 	if err == nil {
 		for _, name := range strings.Fields(out) {
 			remoteURL, err := git.GetConfiguredRemoteURL(ctx, s.workDir(), name)
-			if err == nil && TargetFingerprint(remoteURL) == TargetFingerprint(s.Repo.PushURL()) {
+			if err == nil && TargetFingerprint(remoteURL) == TargetFingerprint(runPushURL(s.Repo, run)) {
 				return name
 			}
 		}
 	}
 	if strings.TrimSpace(s.Repo.ForkURL) != "" {
 		return "fork"
+	}
+	if run.Integration != nil {
+		return run.Integration.Remote
 	}
 	return "origin"
 }
@@ -2114,15 +2348,30 @@ func worktreeClean(ctx context.Context, dir string) (bool, string) {
 		{"MERGE_HEAD", "merge_in_progress"}, {"rebase-merge", "rebase_in_progress"}, {"rebase-apply", "rebase_in_progress"},
 		{"CHERRY_PICK_HEAD", "cherry_pick_in_progress"}, {"REVERT_HEAD", "revert_in_progress"}, {"BISECT_LOG", "bisect_in_progress"}, {"sequencer", "sequencer_in_progress"},
 	}
+	args := []string{"rev-parse"}
 	for _, marker := range markers {
-		path, err := git.Run(ctx, dir, "rev-parse", "--git-path", marker.path)
-		if err == nil {
-			if !filepath.IsAbs(path) {
-				path = filepath.Join(dir, path)
-			}
-			if _, err := os.Stat(path); err == nil {
-				return false, marker.reason
-			}
+		args = append(args, "--git-path", marker.path)
+	}
+	var paths []string
+	if out, err := git.Run(ctx, dir, args...); err == nil {
+		if split := strings.Split(out, "\n"); len(split) == len(markers) {
+			paths = split
+		}
+	}
+	for i, marker := range markers {
+		var path string
+		if paths != nil {
+			path = paths[i]
+		} else if out, err := git.Run(ctx, dir, "rev-parse", "--git-path", marker.path); err == nil {
+			path = out
+		} else {
+			continue
+		}
+		if !filepath.IsAbs(path) {
+			path = filepath.Join(dir, path)
+		}
+		if _, err := os.Stat(path); err == nil {
+			return false, marker.reason
 		}
 	}
 	dirty, err := git.HasUncommittedChanges(ctx, dir)
@@ -2164,7 +2413,7 @@ func exactPushedBinding(repo *db.Repo, run *db.Run, branch string) bool {
 	return repo != nil && run != nil && run.Branch == branch && !run.PushActive && run.HeadSHA != "" &&
 		run.LastPushedSHA != nil && run.HeadSHA == ptr(run.LastPushedSHA) &&
 		run.PushTargetKind != nil && ptr(run.PushTargetKind) == targetKind(repo) &&
-		run.PushTargetFingerprint != nil && ptr(run.PushTargetFingerprint) == TargetFingerprint(repo.PushURL()) &&
+		run.PushTargetFingerprint != nil && ptr(run.PushTargetFingerprint) == TargetFingerprint(runPushURL(repo, run)) &&
 		run.PushRef != nil && ptr(run.PushRef) == "refs/heads/"+branch &&
 		run.PushGeneration != nil
 }
@@ -2242,11 +2491,20 @@ func (s *Service) classifyPipelineOwned(ctx context.Context, state *State, run *
 			state.NextAction = &NextAction{Code: "inspect_and_reconcile_manually", Command: "no-mistakes axi status"}
 			return
 		}
+		if run.TerminalHeadVerifiedAt == nil {
+			if _, proof, refusal := s.proveUnverifiedHead(ctx, *state, run); proof == unverifiedHeadUnproven {
+				*state = refusal
+				return
+			}
+		}
 		state.Safety = "blocked_pipeline_owned_recoverable"
 		state.Recovery = source.evidence
-		if source.archive != nil {
+		switch {
+		case source.err != "":
+			state.Error = source.err
+		case source.archive != nil:
 			state.Error = fmt.Sprintf("the run finished %s with divergent later work preserved at verified archive %s; recover custody at exact required head %s before any local follow-up commit", run.Status, source.archive.ArchiveRef, source.archive.RequiredHeadSHA)
-		} else {
+		default:
 			state.Error = "the run finished " + string(run.Status) + " with unpublished pipeline commits preserved in the local gate; recover custody before any local follow-up commit"
 		}
 		action := source.action
@@ -2419,9 +2677,21 @@ func (s *Service) recoverySourceAvailable(ctx context.Context, state *State, run
 		}
 	}
 
-	ordinaryAvailable := localEligible
+	ordinaryAvailable := localEligible || (gateAvailable && objectExists(ctx, gateDir, preserved) && state.Local.Clean &&
+		localCarriesPreservedWork(ctx, s.workDir(), local, preserved))
 	if !ordinaryAvailable && gateAvailable && objectExists(ctx, gateDir, preserved) && state.Local.Clean && objectExists(ctx, gateDir, local) {
-		ordinaryAvailable = isAncestor(ctx, gateDir, local, preserved) || preservedContainsLocalWork(ctx, gateDir, local, preserved)
+		ordinaryAvailable = isAncestor(ctx, gateDir, local, preserved) || preservedContainsLocalWork(ctx, gateDir, local, preserved) ||
+			localCarriesPreservedWork(ctx, gateDir, local, preserved)
+	}
+	if !ordinaryAvailable && gateAvailable && state.Local.Clean && objectExists(ctx, gateDir, preserved) && objectExists(ctx, s.workDir(), local) &&
+		(!objectExists(ctx, gateDir, local) || !objectExists(ctx, s.workDir(), preserved)) {
+		// Neither repository holds both heads (for example a repair committed
+		// only in the worktree while the preserved pipeline head exists only in
+		// the gate), so no single-repository proof above can run. Explicit
+		// recovery imports the preserved head into the worktree anchor before
+		// it compares anything; inspection must agree with the verdict that
+		// import will reach without performing it.
+		ordinaryAvailable = s.crossRepositoryRelationProven(ctx, gateDir, local, preserved)
 	}
 	if ordinaryAvailable {
 		return recoverySourceProof{
@@ -2432,10 +2702,92 @@ func (s *Service) recoverySourceAvailable(ctx context.Context, state *State, run
 	if archiveProof.available {
 		return archiveProof
 	}
+	if offer, ok := s.pinnedKeepLocalOffer(ctx, state, run); ok {
+		return offer
+	}
 	return unavailableRecoverySource(
 		"blocked_recover_manual_reconciliation",
 		"the run finished "+string(run.Status)+" but its preserved recovery evidence cannot be used safely; inspect and reconcile the recorded and live heads manually",
 	)
+}
+
+// pinnedKeepLocalOffer also covers a legacy verified head that Recover can
+// pin explicitly. Without an existing pin, keep the offer within the archive
+// recovery shape: a clean recorded local head and no independent gate head.
+// An unverified terminal head must never be advertised here.
+func (s *Service) pinnedKeepLocalOffer(ctx context.Context, state *State, run *db.Run) (recoverySourceProof, bool) {
+	if state == nil || run == nil || !state.Local.Clean || run.TerminalHeadVerifiedAt == nil || !terminalRunStatus(run.Status) || strings.TrimSpace(run.HeadSHA) == "" {
+		return recoverySourceProof{}, false
+	}
+	gateDir := strings.TrimSpace(s.GateDir)
+	if gateDir == "" {
+		return recoverySourceProof{}, false
+	}
+	if _, err := os.Stat(gateDir); err != nil {
+		return recoverySourceProof{}, false
+	}
+	preserved := run.HeadSHA
+	if !objectExists(ctx, gateDir, preserved) {
+		return recoverySourceProof{}, false
+	}
+	ref := custody.RecoveryRef(run.ID)
+	if symbolic, err := git.Run(ctx, gateDir, "symbolic-ref", "-q", ref); err == nil && symbolic != "" {
+		return recoverySourceProof{}, false
+	}
+	anchored, pinned, err := git.ExactRefTarget(ctx, gateDir, ref)
+	if err != nil || (pinned && anchored != preserved) {
+		return recoverySourceProof{}, false
+	}
+	if !pinned {
+		if _, recorded := archiveRequiredHead(*state, run); !recorded {
+			return recoverySourceProof{}, false
+		}
+	}
+	if compatible, err := recoveryAnchorCompatible(ctx, s.workDir(), run.ID, preserved); err != nil || !compatible {
+		return recoverySourceProof{}, false
+	}
+	gateHead, gateHeadExists, err := git.ExactRefTarget(ctx, gateDir, "refs/heads/"+state.Local.Branch)
+	if err != nil {
+		return recoverySourceProof{}, false
+	}
+	if !pinned {
+		// This is guidance for the existing explicit recovery, not authority
+		// to reconcile a third head or select an arbitrary working result.
+		if !gateHeadExists || (gateHead != state.Local.Head && gateHead != preserved) {
+			return recoverySourceProof{}, false
+		}
+		if symbolic, err := git.Run(ctx, gateDir, "symbolic-ref", "-q", "refs/heads/"+state.Local.Branch); err == nil && symbolic != "" {
+			return recoverySourceProof{}, false
+		}
+	}
+	if gateHeadExists && gateHead != state.Local.Head && gateHead != preserved {
+		if !objectExists(ctx, gateDir, gateHead) {
+			return recoverySourceProof{}, false
+		}
+		if compatible, err := recoveryGateAnchorCompatible(ctx, gateDir, run.ID, gateHead); err != nil || !compatible {
+			return recoverySourceProof{}, false
+		}
+	}
+	repoID := ""
+	if s.Repo != nil {
+		repoID = s.Repo.ID
+	}
+	source := "pinned_head"
+	message := fmt.Sprintf("the run finished %s; its pipeline commits stay at %s and are not on the branch", run.Status, ref)
+	if !pinned {
+		source = "available_head"
+		message = fmt.Sprintf("the run finished %s; explicit keep-local recovery will preserve its pipeline commits at %s without putting them on the branch; the current local head is kept", run.Status, ref)
+	}
+	return recoverySourceProof{
+		available: true,
+		action:    NextAction{Code: "recover_custody", Command: "no-mistakes axi sync --recover --keep-local"},
+		err:       message,
+		evidence: &RecoveryEvidence{
+			Source: source, RepositoryID: repoID, RunID: run.ID,
+			Branch: state.Local.Branch, RequiredHead: state.Local.Head, PreservedHead: preserved,
+			KeepLocal: true, Proof: "verified",
+		},
+	}, true
 }
 
 func localRecoveryEligible(ctx context.Context, wd string, state *State, run *db.Run) bool {
@@ -2736,7 +3088,27 @@ func samePath(a, b string) bool {
 		}
 		return abs
 	}
-	return resolve(a) == resolve(b)
+	if resolve(a) == resolve(b) {
+		return true
+	}
+	// Spellings that differ only in letter case name one directory on a
+	// case-insensitive volume, and the filesystem is the authority on that.
+	infoA, err := os.Stat(a)
+	if err != nil {
+		return false
+	}
+	infoB, err := os.Stat(b)
+	return err == nil && os.SameFile(infoA, infoB)
+}
+
+func runPushURL(repo *db.Repo, run *db.Run) string {
+	if repo != nil && strings.TrimSpace(repo.ForkURL) != "" {
+		return repo.ForkURL
+	}
+	if run != nil && run.Integration != nil {
+		return run.Integration.TransportURL
+	}
+	return repo.PushURL()
 }
 
 func targetKind(repo *db.Repo) string {

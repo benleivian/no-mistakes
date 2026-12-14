@@ -214,17 +214,17 @@ func TestRunObjectRendersActiveStepDiagnostics(t *testing.T) {
 		HeadSHA: "abcdef1234567890",
 		Steps: []stepView{
 			{
-				Name:             "review",
-				Status:           string(types.StepStatusFixing),
-				StartedAt:        &started,
-				RoundStartedAt:   &roundStarted,
-				LastActivityAt:   &last,
-				LastActivity:     "codex started pid=4242",
-				AgentPID:         &pid,
-				FixRoundCount:    0,
-				AutoFixLimit:     3,
-				PendingFixSource: db.RoundSelectionSourceAutoFix,
-				QuietWarning:     10 * time.Minute,
+				Name:              "review",
+				Status:            string(types.StepStatusFixing),
+				StartedAt:         &started,
+				RoundStartedAt:    &roundStarted,
+				LastActivityAt:    &last,
+				LastActivity:      "codex started pid=4242",
+				AgentPID:          &pid,
+				AutoFixRoundCount: 1,
+				AutoFixLimit:      3,
+				PendingFixSource:  db.RoundSelectionSourceAutoFix,
+				QuietWarning:      10 * time.Minute,
 			},
 		},
 	}
@@ -321,6 +321,77 @@ func TestStatusRendersCurrentAutoFixAttemptWithPersistedLimit(t *testing.T) {
 	}
 }
 
+// An operator-started fix is stored with an auto_fix trigger, but the executor
+// spends the automatic budget only on rounds selected by auto-fix (issue #1907).
+func TestStatusAutoFixAttemptSkipsAnOperatorStartedFixRound(t *testing.T) {
+	selected := `["test-2"]`
+	tests := []struct {
+		name           string
+		operatorSelect func(database *db.DB, roundID string) error
+	}{
+		{
+			name: "operator declined every finding",
+			operatorSelect: func(database *db.DB, roundID string) error {
+				return database.SetStepRoundDeclined(roundID)
+			},
+		},
+		{
+			name: "operator selected findings",
+			operatorSelect: func(database *db.DB, roundID string) error {
+				return database.SetStepRoundSelection(roundID, &selected, db.RoundSelectionSourceUser)
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			database := openTestDB(t)
+			repo, err := database.InsertRepo(t.TempDir(), "origin", "main")
+			if err != nil {
+				t.Fatalf("insert repo: %v", err)
+			}
+			run, err := database.InsertRun(repo.ID, "feature/operator-fix", "abcdef1234567890", "base")
+			if err != nil {
+				t.Fatalf("insert run: %v", err)
+			}
+			step, err := database.InsertStepResult(run.ID, types.StepTest)
+			if err != nil {
+				t.Fatalf("insert step: %v", err)
+			}
+			if err := database.UpdateStepStatus(step.ID, types.StepStatusFixing); err != nil {
+				t.Fatalf("mark step fixing: %v", err)
+			}
+			if err := database.SetStepAutoFixLimit(step.ID, 3); err != nil {
+				t.Fatalf("set auto-fix limit: %v", err)
+			}
+			for i, trigger := range []string{"initial", "auto_fix", "auto_fix", "auto_fix"} {
+				round, err := database.InsertStepRound(step.ID, i+1, trigger, nil, nil, 10)
+				if err != nil {
+					t.Fatalf("insert round %d: %v", i+1, err)
+				}
+				if i == 1 {
+					err = tt.operatorSelect(database, round.ID)
+				} else {
+					err = database.SetStepRoundSelection(round.ID, &selected, db.RoundSelectionSourceAutoFix)
+				}
+				if err != nil {
+					t.Fatalf("select round %d: %v", i+1, err)
+				}
+			}
+
+			steps, err := database.GetStepsByRun(run.ID)
+			if err != nil {
+				t.Fatalf("load steps: %v", err)
+			}
+			rv := runViewFromDB(run, steps, database)
+			annotateRunView(&axiEnv{d: database, p: paths.WithRoot(t.TempDir()), cfg: &config.GlobalConfig{}}, &rv)
+			out := axiDoc(runObjectField(rv))
+			if !strings.Contains(out, `test,fixing`) || !strings.Contains(out, `auto-fix 3/3`) {
+				t.Fatalf("status should render the third automatic attempt as auto-fix 3/3, got:\n%s", out)
+			}
+		})
+	}
+}
+
 func TestFormatParkedFor(t *testing.T) {
 	restore := nowUnix
 	nowUnix = func() int64 { return 1_000_000 }
@@ -361,6 +432,31 @@ func TestGateHelpForUnvalidatedTestWorkDoesNotOfferSkip(t *testing.T) {
 	}
 	if !strings.Contains(out, "Do not skip this step") || !strings.Contains(out, "--action fix") || !strings.Contains(out, "`no-mistakes axi abort`") {
 		t.Fatalf("gate help missing the skip warning, the fix path, or the real abort command:\n%s", out)
+	}
+}
+
+func TestGateHelpForProtectedPathRefusalWithExhaustedReviewBudget(t *testing.T) {
+	protected, err := types.ParseFindingsJSON(pipeline.ProtectedPathOutcome(&pipeline.ProtectedPathError{Path: "package.lock", Rule: "*.lock"}).Findings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	protectedOnly := stepView{Name: "review", Status: "fix_review", FindingsJSON: findingsJSON(t, protected.Items, protected.Summary)}
+	if out := axiDoc(gateFields(protectedOnly)...); !strings.Contains(out, "--action fix") {
+		t.Fatalf("protected-path refusal with budget left lost its fix retry:\n%s", out)
+	}
+
+	exhausted := append(protected.Items, types.Finding{ID: "review-fix-rounds-exhausted", Severity: "warning", Action: types.ActionAskUser, Description: "Review used 1/1 fix rounds"})
+	gate := stepView{Name: "review", Status: "fix_review", FindingsJSON: findingsJSON(t, exhausted, protected.Summary)}
+	for _, runID := range []string{"", "run-7"} {
+		out := axiDoc(gateFieldsForRun(gate, runID)...)
+		if strings.Contains(out, "--action fix") || strings.Contains(out, "--action approve") {
+			t.Fatalf("gate help offers a response the executor refuses (fix: budget exhausted, approve: protected path):\n%s", out)
+		}
+		for _, want := range []string{"--action skip", "`no-mistakes axi abort" + runFlag(runID) + "`", "Approve is rejected", "fix-round budget is exhausted"} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("gate help missing %q:\n%s", want, out)
+			}
+		}
 	}
 }
 
@@ -539,6 +635,9 @@ func TestParseAddFinding(t *testing.T) {
 	}
 	if _, err := parseAddFinding(`not json`); err == nil {
 		t.Error("expected error for invalid JSON")
+	}
+	if _, err := parseAddFinding(`{"description":"add a nil check","driver_instructions":"only touch a.go"}`); err == nil {
+		t.Error("expected error for driver_instructions on an added finding")
 	}
 }
 

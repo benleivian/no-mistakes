@@ -273,6 +273,7 @@ func fakeGH(t *testing.T, prViewURL string) (env []string, logFile string) {
 		"FAKE_CLI_LOG":          logFile,
 		"FAKE_CLI_PR_URL":       prViewURL,
 		"FAKE_CLI_PR_BODY_FILE": bodyFile,
+		"FAKE_CLI_REAL_GIT":     testGitExecutable,
 	})
 	return env, logFile
 }
@@ -296,6 +297,7 @@ func fakeGHWithBase(t *testing.T, prViewURL, prBase string) (env []string, logFi
 		"FAKE_CLI_PR_URL":       prViewURL,
 		"FAKE_CLI_PR_BASE":      prBase,
 		"FAKE_CLI_PR_BODY_FILE": bodyFile,
+		"FAKE_CLI_REAL_GIT":     testGitExecutable,
 	})
 	return env, logFile
 }
@@ -668,7 +670,8 @@ func fakeCIGHNoChecks(t *testing.T) []string {
 
 // fakeCIGlab creates a fake glab binary that serves the CI monitoring endpoints.
 // state is the MR state ("opened", "merged", "closed"); checksJSON is a JSON
-// array of jobs for `glab ci status` / `glab ci get`.
+// array of pipeline jobs the checks read reports (`glab ci get` or the
+// paginated REST jobs route, depending on whether the project path is known).
 func fakeCIGlab(t *testing.T, state, checksJSON string) []string {
 	t.Helper()
 	binDir := fakeCLIBinDir(t)
